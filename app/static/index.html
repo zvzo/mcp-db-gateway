@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DB MCP Gateway — 统一多环境数据库网关</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 登录界面 -->
+  <div id="login-view" class="login-backdrop hidden">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-logo">MCP</div>
+        <div>
+          <h1>DB MCP Gateway</h1>
+          <p class="muted">统一多环境数据库 Streamable HTTP 网关</p>
+        </div>
+      </div>
+      <form id="login-form">
+        <label class="field-label" for="login-password">管理员密码</label>
+        <input
+          id="login-password"
+          type="password"
+          class="input"
+          placeholder="请输入 ADMIN_PASSWORD"
+          autocomplete="current-password"
+          required
+        />
+        <p id="login-error" class="error-text hidden"></p>
+        <button type="submit" class="btn btn-primary btn-full">登录控制台</button>
+      </form>
+      <p class="hint-text">密码通过环境变量 <code>ADMIN_PASSWORD</code> 配置（默认 <code>admin123</code>）</p>
+    </div>
+  </div>
+
+  <!-- 主控制台 -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo">MCP</div>
+        <div>
+          <div class="brand-title">DB Gateway</div>
+          <div class="brand-sub">Streamable HTTP</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-item active" data-tab="overview">概览与环境</button>
+        <button class="nav-item" data-tab="datasources">数据源管理</button>
+        <button class="nav-item" data-tab="tokens">Token 与接入</button>
+        <button class="nav-item" data-tab="audit">审计日志</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="endpoint-pill">
+          <span class="dot-online"></span>
+          <span>MCP 就绪：<code>/mcp</code></span>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <!-- 概览 -->
+      <section id="tab-overview" class="tab-panel active">
+        <header class="page-header">
+          <div>
+            <h2>系统概览</h2>
+            <p class="muted">多环境数据库凭据托管、只读护栏与统一 AI 访问入口</p>
+          </div>
+          <button class="btn btn-primary" id="quick-add-ds">+ 新增数据源</button>
+        </header>
+
+        <div class="stats-grid" id="stats-grid"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>环境分布</h3>
+            <span class="muted">点击环境卡片快速筛选对应数据源</span>
+          </div>
+          <div id="env-cards" class="env-grid"></div>
+        </div>
+      </section>
+
+      <!-- 数据源管理 -->
+      <section id="tab-datasources" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>数据源管理</h2>
+            <p class="muted">密码使用 Fernet 加密存储，AI 仅能通过环境别名访问，无法读取明文凭据</p>
+          </div>
+          <button class="btn btn-primary" id="btn-new-ds">+ 添加数据源</button>
+        </header>
+
+        <div class="filter-bar">
+          <div class="chip-group" id="ds-env-filters"></div>
+        </div>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>环境</th>
+                  <th>类型</th>
+                  <th>连接地址</th>
+                  <th>权限与护栏</th>
+                  <th>状态</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ds-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Token 与客户端接入 -->
+      <section id="tab-tokens" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>MCP 访问令牌与接入配置</h2>
+            <p class="muted">为不同的 AI 客户端或团队成员分配最小权限 Token，并生成一键接入 JSON</p>
+          </div>
+          <button class="btn btn-primary" id="btn-new-token">+ 生成令牌</button>
+        </header>
+
+        <div id="new-token-banner" class="alert-banner hidden">
+          <div>
+            <strong>令牌创建成功（请立即复制，关闭后不再显示明文）：</strong>
+            <code id="created-token-value" class="token-code"></code>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-sm btn-primary" id="copy-created-token">复制 Token</button>
+            <button class="btn btn-sm btn-ghost" id="close-token-banner">关闭</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>已签发令牌</h3>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>令牌预览</th>
+                  <th>允许环境</th>
+                  <th>写权限</th>
+                  <th>最近使用</th>
+                  <th>状态</th>
+                  <th class="text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="token-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>AI 客户端接入配置生成（Streamable HTTP）</h3>
+            <div class="btn-group">
+              <select id="snippet-mode" class="input input-sm">
+                <option value="env">环境隔离端点 (/mcp/{env}) — 推荐</option>
+                <option value="unified">统一聚合端点 (/mcp)</option>
+              </select>
+              <select id="snippet-env" class="input input-sm"></select>
+              <button class="btn btn-sm btn-secondary" id="btn-copy-snippet">复制 JSON</button>
+            </div>
+          </div>
+          <div class="snippet-grid">
+            <div>
+              <label class="field-label" for="snippet-token-input">填入 Token（可粘贴刚生成的 Token 预览完整配置）</label>
+              <input id="snippet-token-input" class="input" placeholder="mcp_xxxxxxxxxxxxxxxx" />
+            </div>
+            <div>
+              <label class="field-label">在线握手测试（initialize + tools/list）</label>
+              <div class="btn-group">
+                <button class="btn btn-secondary" id="btn-test-mcp">测试当前配置连通性</button>
+                <span id="mcp-test-status" class="muted"></span>
+              </div>
+            </div>
+          </div>
+          <pre id="client-snippet-pre" class="code-block"></pre>
+        </div>
+      </section>
+
+      <!-- 审计日志 -->
+      <section id="tab-audit" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>调用审计日志</h2>
+            <p class="muted">记录所有 AI 工具调用、执行耗时以及安全护栏拦截详情</p>
+          </div>
+          <div class="btn-group">
+            <select id="audit-env-filter" class="input input-sm">
+              <option value="">全部环境</option>
+            </select>
+            <select id="audit-status-filter" class="input input-sm">
+              <option value="">全部状态</option>
+              <option value="success">成功</option>
+              <option value="blocked">已拦截</option>
+              <option value="error">错误</option>
+            </select>
+            <button class="btn btn-secondary" id="btn-refresh-audit">刷新</button>
+          </div>
+        </header>
+
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>时间 (UTC)</th>
+                  <th>客户端/Token</th>
+                  <th>环境 / 数据源</th>
+                  <th>工具</th>
+                  <th>语句预览</th>
+                  <th>状态</th>
+                  <th>行数 / 耗时</th>
+                </tr>
+              </thead>
+              <tbody id="audit-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 数据源编辑弹窗 -->
+  <div id="ds-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="ds-modal-title">新增数据源</h3>
+        <button class="btn btn-ghost btn-sm" id="ds-modal-close">✕</button>
+      </div>
+      <form id="ds-form" class="modal-body">
+        <input type="hidden" id="ds-id" />
+        <div class="form-grid">
+          <div>
+            <label class="field-label">数据源名称 *</label>
+            <input id="ds-name" class="input" placeholder="例如 orders-test" required />
+          </div>
+          <div>
+            <label class="field-label">所属环境 *</label>
+            <input id="ds-env" class="input" list="env-suggestions" placeholder="local / test / prod" required />
+            <datalist id="env-suggestions">
+              <option value="local"></option>
+              <option value="dev"></option>
+              <option value="test"></option>
+              <option value="staging"></option>
+              <option value="prod"></option>
+            </datalist>
+          </div>
+          <div>
+            <label class="field-label">数据库类型 *</label>
+            <select id="ds-type" class="input">
+              <option value="postgresql">PostgreSQL</option>
+              <option value="mysql">MySQL / MariaDB</option>
+              <option value="sqlite">SQLite</option>
+              <option value="mssql">SQL Server (MSSQL)</option>
+              <option value="mongodb">MongoDB</option>
+              <option value="redis">Redis</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label">权限模式</label>
+            <select id="ds-mode" class="input">
+              <option value="readonly">只读模式（推荐）</option>
+              <option value="readwrite">读写模式（受安全护栏限制）</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="network-fields" class="form-grid">
+          <div>
+            <label class="field-label">主机地址 (Host)</label>
+            <input id="ds-host" class="input" placeholder="localhost 或容器服务名" />
+          </div>
+          <div>
+            <label class="field-label">端口 (Port)</label>
+            <input id="ds-port" type="number" class="input" placeholder="5432" />
+          </div>
+          <div>
+            <label class="field-label">数据库名 / Redis DB 索引</label>
+            <input id="ds-db" class="input" placeholder="app_db 或 0" />
+          </div>
+          <div>
+            <label class="field-label">用户名</label>
+            <input id="ds-user" class="input" placeholder="ai_readonly" />
+          </div>
+          <div class="col-span-2">
+            <label class="field-label">密码 <span id="pwd-hint" class="muted"></span></label>
+            <input id="ds-pwd" type="password" class="input" placeholder="留空表示不修改或无密码" autocomplete="new-password" />
+          </div>
+        </div>
+
+        <div id="sqlite-fields" class="hidden">
+          <label class="field-label">SQLite 文件路径（容器内路径）</label>
+          <input id="ds-sqlite-path" class="input" placeholder="/app/data/sample.db" />
+        </div>
+
+        <div class="form-grid">
+          <div>
+            <label class="field-label">最大返回行数 (max_rows)</label>
+            <input id="ds-max-rows" type="number" class="input" value="100" min="1" max="5000" />
+          </div>
+          <div>
+            <label class="field-label">超时时间（秒）</label>
+            <input id="ds-timeout" type="number" class="input" value="15" min="1" max="120" />
+          </div>
+          <div class="col-span-2">
+            <label class="field-label">敏感脱敏字段（逗号分隔）</label>
+            <input id="ds-masked" class="input" value="password,passwd,secret,token,api_key,private_key" />
+          </div>
+          <div class="col-span-2">
+            <label class="field-label">备注说明（供 AI 理解业务用途）</label>
+            <input id="ds-desc" class="input" placeholder="例如：测试环境订单库（仅包含脱敏订单数据）" />
+          </div>
+        </div>
+
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="ds-block-dangerous" checked /> 拦截高危语句（无 WHERE 的 UPDATE/DELETE、DROP DATABASE、TRUNCATE）</label>
+          <label><input type="checkbox" id="ds-enabled" checked /> 启用该数据源</label>
+        </div>
+
+        <div id="ds-test-result" class="test-result hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-test-draft">测试连接</button>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" id="ds-modal-cancel">取消</button>
+            <button type="submit" class="btn btn-primary">保存配置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Token 创建弹窗 -->
+  <div id="token-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>生成 MCP 访问令牌</h3>
+        <button class="btn btn-ghost btn-sm" id="token-modal-close">✕</button>
+      </div>
+      <form id="token-form" class="modal-body">
+        <div>
+          <label class="field-label">客户端 / 令牌名称 *</label>
+          <input id="token-name" class="input" placeholder="例如：Antigravity-日常开发" required />
+        </div>
+        <div>
+          <label class="field-label">允许访问的环境（逗号分隔，<code>*</code> 表示全部）</label>
+          <input id="token-envs" class="input" value="local,test" placeholder="local,test 或 *" />
+        </div>
+        <div class="checkbox-row">
+          <label><input type="checkbox" id="token-allow-write" /> 允许该令牌在 <code>readwrite</code> 数据源上执行写工具（仍受数据源自身只读设置限制）</label>
+        </div>
+        <div class="modal-footer">
+          <span></span>
+          <div class="btn-group">
+            <button type="button" class="btn btn-ghost" id="token-modal-cancel">取消</button>
+            <button type="submit" class="btn btn-primary">立即生成</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

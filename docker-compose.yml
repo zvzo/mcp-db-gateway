@@ -1,0 +1,54 @@
+services:
+  mcp-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: db-mcp-gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      GATEWAY_PORT: "8080"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"
+      GATEWAY_MASTER_KEY: "${GATEWAY_MASTER_KEY:-}"
+      DATA_DIR: "/app/data"
+      CORS_ORIGINS: "${CORS_ORIGINS:-*}"
+    volumes:
+      - gateway_data:/app/data
+      # 若需挂载本地 SQLite 数据库文件，可取消下一行注释：
+      # - ./sqlite_dbs:/app/sqlite_dbs:ro
+    networks:
+      - mcp-net
+
+  # 可选示例数据库（用于本地快速联调测试，使用 `docker compose --profile demo up -d` 启动）
+  demo-postgres:
+    image: postgres:16-alpine
+    container_name: mcp-demo-postgres
+    profiles: ["demo"]
+    environment:
+      POSTGRES_DB: app_test
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_password
+    ports:
+      - "5432:5432"
+    networks:
+      - mcp-net
+
+  demo-mysql:
+    image: mysql:8.0
+    container_name: mcp-demo-mysql
+    profiles: ["demo"]
+    environment:
+      MYSQL_DATABASE: app_test
+      MYSQL_ROOT_PASSWORD: demo_mysql_password
+    ports:
+      - "3306:3306"
+    networks:
+      - mcp-net
+
+volumes:
+  gateway_data:
+
+networks:
+  mcp-net:
+    driver: bridge

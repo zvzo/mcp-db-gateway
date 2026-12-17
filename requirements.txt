@@ -1,0 +1,13 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+pydantic==2.11.3
+pydantic-settings==2.8.1
+cryptography==44.0.2
+sqlparse==0.5.3
+psycopg[binary]==3.2.6
+pymysql==1.1.1
+python-tds==1.16.1
+pymongo==4.11.3
+redis==5.2.1
+python-multipart==0.0.20
+httpx==0.28.1
