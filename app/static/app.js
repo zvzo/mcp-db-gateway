@@ -2,6 +2,47 @@
  * DB MCP Gateway Web 管理控制台前端逻辑
  */
 
+const THEME_STORAGE_KEY = "mcp-gateway-theme";
+
+const SUN_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+const MOON_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+
+function resolveInitialTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch (err) {
+    // 忽略无存储权限的异常
+  }
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+    ? "light"
+    : "dark";
+}
+
+function applyTheme(theme, persist = false) {
+  const next = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch (err) {
+      // 忽略无存储权限的异常
+    }
+  }
+  const label = next === "dark" ? "浅色主题" : "深色主题";
+  const title = next === "dark" ? "切换到浅色主题" : "切换到深色主题";
+  const icon = next === "dark" ? SUN_ICON : MOON_ICON;
+  document.querySelectorAll(".theme-toggle").forEach((btn) => {
+    btn.innerHTML = `${icon}<span>${label}</span>`;
+    btn.title = title;
+  });
+}
+
+function toggleTheme() {
+  const current = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+  applyTheme(current === "dark" ? "light" : "dark", true);
+}
+
 const DEFAULT_PORTS = {
   postgresql: 5432,
   mysql: 3306,
@@ -812,6 +853,23 @@ async function runAuditCleanup(days) {
 
 /* ---------- 事件绑定 ---------- */
 function bindEvents() {
+  document.querySelectorAll(".theme-toggle").forEach((btn) => {
+    btn.addEventListener("click", toggleTheme);
+  });
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onSystemChange = (e) => {
+      try {
+        if (localStorage.getItem(THEME_STORAGE_KEY)) return;
+      } catch (err) {
+        // 忽略无存储权限的异常
+      }
+      applyTheme(e.matches ? "light" : "dark", false);
+    };
+    if (mq.addEventListener) mq.addEventListener("change", onSystemChange);
+    else if (mq.addListener) mq.addListener(onSystemChange);
+  }
+
   document.getElementById("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const errEl = document.getElementById("login-error");
@@ -1039,6 +1097,7 @@ function bindEvents() {
 }
 
 async function init() {
+  applyTheme(resolveInitialTheme(), false);
   bindEvents();
   try {
     const auth = await apiFetch("/api/auth/me");

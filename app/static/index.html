@@ -4,11 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DB MCP Gateway — 统一多环境数据库网关</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("mcp-gateway-theme");
+        var theme = saved || (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <!-- 登录界面 -->
   <div id="login-view" class="login-backdrop hidden">
+    <button type="button" class="btn btn-secondary btn-sm theme-toggle login-theme-btn" aria-label="切换主题"></button>
     <div class="login-card">
       <div class="brand-row">
         <div class="brand-logo">MCP</div>
@@ -57,7 +67,10 @@
           <span class="dot-online"></span>
           <span>MCP 就绪：<code>/mcp</code></span>
         </div>
-        <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+        <div class="sidebar-footer-actions">
+          <button type="button" class="btn btn-secondary btn-sm theme-toggle" aria-label="切换主题"></button>
+          <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+        </div>
       </div>
     </aside>
 
