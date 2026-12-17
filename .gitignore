@@ -10,3 +10,4 @@ data/
 *.sqlite
 *.master.key
 .DS_Store
+.workbuddy

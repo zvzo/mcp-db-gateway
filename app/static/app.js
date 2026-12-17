@@ -378,12 +378,18 @@ function toggleDbFields(dbType) {
   const isSqlite = dbType === "sqlite";
   document.getElementById("network-fields").classList.toggle("hidden", isSqlite);
   document.getElementById("sqlite-fields").classList.toggle("hidden", !isSqlite);
+  document.getElementById("ds-db-field").classList.toggle("hidden", isSqlite);
 }
 
 function openDatasourceModal(ds = null) {
   document.getElementById("ds-test-result").classList.add("hidden");
   document.getElementById("ds-id").value = ds ? ds.id : "";
   document.getElementById("ds-modal-title").textContent = ds ? `编辑数据源：${ds.name}` : "新增数据源";
+  document.getElementById("ds-save-btn").textContent = ds ? "保存修改" : "保存数据源";
+  const formBody = document.querySelector(".ds-form-body");
+  if (formBody) formBody.scrollTop = 0;
+  const advPanel = document.getElementById("ds-advanced-panel");
+  if (advPanel) advPanel.open = false;
   document.getElementById("ds-name").value = ds ? ds.name : "";
   document.getElementById("ds-env").value = ds ? ds.env : "test";
   document.getElementById("ds-type").value = ds ? ds.db_type : "postgresql";
@@ -394,7 +400,7 @@ function openDatasourceModal(ds = null) {
   document.getElementById("ds-allowed-dbs").value = ds ? (ds.allowed_databases || []).join(",") : "";
   document.getElementById("ds-user").value = ds ? ds.username : "";
   document.getElementById("ds-pwd").value = "";
-  document.getElementById("pwd-hint").textContent = ds && ds.has_password ? "（已保存加密密码，留空保持不变）" : "";
+  document.getElementById("pwd-hint").textContent = ds && ds.has_password ? "（已保存，留空不改）" : "";
   document.getElementById("ds-sqlite-path").value = ds ? ds.sqlite_path : "";
   document.getElementById("ds-max-rows").value = ds ? ds.max_rows : 100;
   document.getElementById("ds-timeout").value = ds ? ds.timeout_seconds : 15;
@@ -912,6 +918,7 @@ function bindEvents() {
 
   document.getElementById("btn-test-draft").addEventListener("click", async () => {
     const resBox = document.getElementById("ds-test-result");
+    const revealResult = () => resBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
     resBox.classList.remove("hidden", "ok", "fail");
     resBox.textContent = "正在尝试连接数据库...";
     try {
@@ -934,6 +941,7 @@ function bindEvents() {
       resBox.classList.add("fail");
       resBox.textContent = `测试请求异常：${err.message}`;
     }
+    revealResult();
   });
 
   document.getElementById("ds-form").addEventListener("submit", async (e) => {
