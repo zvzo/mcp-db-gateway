@@ -20,6 +20,20 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _clean_str_list(values: Any) -> list[str]:
+    """清洗字符串列表：去空白、去重并保持原有顺序。"""
+    if isinstance(values, str):
+        values = [part.strip() for part in values.split(",")]
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    cleaned: list[str] = []
+    for item in values:
+        text = str(item).strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
 class GatewayStorage:
     """管理数据源配置、AI 访问令牌与审计日志的持久化存储。"""
 
@@ -61,6 +75,7 @@ class GatewayStorage:
                     timeout_seconds INTEGER NOT NULL DEFAULT 15,
                     block_dangerous INTEGER NOT NULL DEFAULT 1,
                     masked_columns TEXT NOT NULL DEFAULT '[]',
+                    allowed_databases TEXT NOT NULL DEFAULT '[]',
                     description TEXT DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -93,12 +108,22 @@ class GatewayStorage:
                     status TEXT NOT NULL,
                     rows_affected INTEGER DEFAULT 0,
                     duration_ms INTEGER DEFAULT 0,
-                    error_message TEXT DEFAULT ''
+                    error_message TEXT DEFAULT '',
+                    database_name TEXT DEFAULT ''
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
                 """
             )
+            # 兼容旧版本数据库文件：按需补齐新增字段
+            self._ensure_column(conn, "datasources", "allowed_databases", "allowed_databases TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(conn, "audit_logs", "database_name", "database_name TEXT DEFAULT ''")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
     # ---------- 数据源管理 ----------
 
@@ -120,6 +145,7 @@ class GatewayStorage:
             "timeout_seconds": row["timeout_seconds"],
             "block_dangerous": bool(row["block_dangerous"]),
             "masked_columns": json.loads(row["masked_columns"] or "[]"),
+            "allowed_databases": json.loads(row["allowed_databases"] or "[]"),
             "description": row["description"],
             "enabled": bool(row["enabled"]),
             "created_at": row["created_at"],
@@ -186,9 +212,9 @@ class GatewayStorage:
                 INSERT INTO datasources (
                     id, name, env, db_type, host, port, database_name, username,
                     encrypted_password, sqlite_path, extra_options, mode, max_rows,
-                    timeout_seconds, block_dangerous, masked_columns, description,
-                    enabled, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    timeout_seconds, block_dangerous, masked_columns, allowed_databases,
+                    description, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ds_id,
@@ -207,6 +233,7 @@ class GatewayStorage:
                     int(data.get("timeout_seconds") or 15),
                     1 if data.get("block_dangerous", True) else 0,
                     json.dumps(masked_cols, ensure_ascii=False),
+                    json.dumps(_clean_str_list(data.get("allowed_databases") or []), ensure_ascii=False),
                     (data.get("description") or "").strip(),
                     1 if data.get("enabled", True) else 0,
                     now,
@@ -251,6 +278,7 @@ class GatewayStorage:
                     timeout_seconds = ?,
                     block_dangerous = ?,
                     masked_columns = ?,
+                    allowed_databases = ?,
                     description = ?,
                     enabled = ?,
                     updated_at = ?
@@ -282,6 +310,12 @@ class GatewayStorage:
                         data["masked_columns"]
                         if "masked_columns" in data and data["masked_columns"] is not None
                         else json.loads(existing["masked_columns"] or "[]"),
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        _clean_str_list(data["allowed_databases"])
+                        if "allowed_databases" in data and data["allowed_databases"] is not None
+                        else json.loads(existing["allowed_databases"] or "[]"),
                         ensure_ascii=False,
                     ),
                     (data.get("description", existing["description"]) or "").strip(),
@@ -442,6 +476,7 @@ class GatewayStorage:
         rows_affected: int = 0,
         duration_ms: int = 0,
         error_message: str = "",
+        database_name: str = "",
     ) -> None:
         """记录单次 MCP 工具调用审计日志。"""
         with self._connect() as conn:
@@ -449,8 +484,9 @@ class GatewayStorage:
                 """
                 INSERT INTO audit_logs (
                     created_at, client_name, token_id, env, datasource_name,
-                    tool_name, statement_preview, status, rows_affected, duration_ms, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_name, statement_preview, status, rows_affected, duration_ms,
+                    error_message, database_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _utc_now(),
@@ -459,11 +495,12 @@ class GatewayStorage:
                     env,
                     datasource_name,
                     tool_name,
-                    statement_preview[:1000],
+                    statement_preview[:20000],
                     status,
                     rows_affected,
                     duration_ms,
-                    error_message[:1000],
+                    error_message[:4000],
+                    database_name,
                 ),
             )
 
@@ -488,6 +525,64 @@ class GatewayStorage:
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
+
+    def count_audit_logs(
+        self,
+        env: str | None = None,
+        status: str | None = None,
+    ) -> int:
+        """统计审计日志数量（支持按环境与状态过滤）。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if env:
+            clauses.append("env = ?")
+            params.append(env)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT COUNT(*) AS cnt FROM audit_logs {where_sql}", params).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_audit_log(self, log_id: int) -> dict[str, Any] | None:
+        """按 ID 查询单条审计日志（包含完整语句与错误信息）。"""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM audit_logs WHERE id = ?", (log_id,)).fetchone()
+            return dict(row) if row else None
+
+    def delete_audit_log(self, log_id: int) -> bool:
+        """删除单条审计日志。"""
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM audit_logs WHERE id = ?", (log_id,))
+            return cursor.rowcount > 0
+
+    def clear_audit_logs(
+        self,
+        env: str | None = None,
+        status: str | None = None,
+        before_days: int | None = None,
+    ) -> int:
+        """清理审计日志；支持按环境、状态及保留天数（清理 N 天前）过滤，返回删除条数。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if env:
+            clauses.append("env = ?")
+            params.append(env)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if before_days is not None and before_days > 0:
+            cutoff = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() - before_days * 86400,
+                tz=timezone.utc,
+            ).isoformat()
+            clauses.append("created_at < ?")
+            params.append(cutoff)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            cursor = conn.execute(f"DELETE FROM audit_logs {where_sql}", params)
+            return int(cursor.rowcount or 0)
 
     def get_dashboard_stats(self) -> dict[str, Any]:
         """获取管理后台仪表盘聚合统计数据。"""

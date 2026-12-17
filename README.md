@@ -5,6 +5,7 @@
 ## 核心特性
 
 * **多数据库支持**：PostgreSQL、MySQL / MariaDB、SQLite、SQL Server (MSSQL)、MongoDB、Redis。
+* **实例级接入与多库访问**：数据源可不填默认数据库（实例级接入），通过 `list_databases` 查看可访问数据库，并在工具调用中用 `database` 参数切换任意/允许的数据库；也支持在单个数据源上配置多个允许访问的数据库。
 * **多环境隔离与双路由模式**：
   * **环境隔离端点**（推荐）：`/mcp/{env}`（如 `/mcp/local`、`/mcp/test`、`/mcp/prod`），物理锁定环境，防止跨环境误操作。
   * **统一聚合端点**：`/mcp`，适合需要在单次会话中跨环境查看数据结构的场景。
@@ -71,13 +72,43 @@ docker compose up -d --build
 
 ## 暴露的 MCP 工具清单
 
-| 工具名 | 说明 | 权限要求 |
-| :--- | :--- | :--- |
-| `list_datasources` | 列出当前令牌有权访问的环境与数据源 | 所有有效令牌 |
-| `list_tables` | 列出表、集合或 Redis 采样键 | 所有有效令牌 |
-| `describe_table` | 查看表字段结构或 Redis 键类型/TTL | 所有有效令牌 |
-| `query_readonly` | 执行只读查询（强制单句、自动截断与脱敏） | 所有有效令牌 |
-| `execute_write` | 执行写入/DDL（受无 `WHERE` 删改与删库护栏拦截） | **仅当** Token 允许写 **且** 数据源为 `readwrite` 时可用 |
+| 工具名 | 说明 | 通用参数 | 权限要求 |
+| :--- | :--- | :--- | :--- |
+| `list_datasources` | 列出当前令牌有权访问的环境与数据源，包含 `default_database`、`database_access`、`allowed_databases` | `env` | 所有有效令牌 |
+| `list_databases` | 列出指定数据源上允许访问的数据库（实例级操作）；未设置默认库时必须先调用它 | `datasource`、`env` | 所有有效令牌 |
+| `list_tables` | 列出指定数据库中的表、集合或 Redis 采样键 | `datasource`、`database`、`env` | 所有有效令牌 |
+| `describe_table` | 查看表字段结构或 Redis 键类型/TTL | `table`、`datasource`、`database`、`env` | 所有有效令牌 |
+| `query_readonly` | 执行只读查询（强制单句、自动截断与脱敏） | `statement`、`datasource`、`database`、`env` | 所有有效令牌 |
+| `execute_write` | 执行写入/DDL（受无 `WHERE` 删改与删库护栏拦截） | `statement`、`datasource`、`database`、`env` | **仅当** Token 允许写 **且** 数据源为 `readwrite` 时可用 |
+
+### 数据库选择与访问范围规则（无隐藏默认库）
+
+数据源有两个相关字段：`database_name`（默认数据库，可留空）与 `allowed_databases`（允许访问的数据库列表，可多个）。
+
+**允许范围判定（按优先级）：**
+1. `allowed_databases` 包含 `*` → 允许访问实例上全部可见数据库；
+2. `allowed_databases` 非空 → 仅允许列表内的数据库；
+3. `allowed_databases` 为空且填写了 `database_name` → 仅允许该默认数据库（兼容原有单库配置）；
+4. `allowed_databases` 为空且 `database_name` 留空 → 实例级接入，允许访问实例上全部可见数据库。
+
+**目标数据库解析：**
+- 调用工具时显式传入 `database` → 先校验是否在允许范围内，越权返回「安全拦截」并记入审计日志；
+- 未传 `database` 但数据源设置了默认数据库 → 使用默认数据库；
+- 未传 `database` 且未设置默认数据库 → 直接报错并提示先调用 `list_databases`，**不会静默回退到任何默认库**。
+- 未指定 `datasource` 且同环境存在多个数据源时：若传入了 `database` 且仅有一个数据源允许该库，自动匹配该数据源；否则报错要求明确指定 `datasource`。
+- 实际访问的数据库会记录在审计日志的 `database_name` 字段中，并在管理台详情弹窗展示。
+
+**各类型说明：**
+- PostgreSQL / MySQL / SQL Server：`database` 为库名，`list_databases` 分别查询 `pg_database`、`SHOW DATABASES`、`sys.databases`。
+- MongoDB：`database` 为库名，`list_databases` 使用 `listDatabaseNames`（也兼容在查询 JSON 体内传入 `database` 字段）。
+- Redis：`database` 为数字 DB 索引（如 `0`、`1`），`allowed_databases` 也填索引字符串；`list_databases` 返回可用索引（默认按 `CONFIG GET databases`，失败回退 16 个）。
+- SQLite：单文件数据库，`database` 可省略或填写数据库文件名/去扩展名文件名；`list_databases` 返回当前文件名。
+- 仅 `test_connection` 与 `list_databases` 属于实例级操作：若数据源未设置默认库，PG 使用 `postgres`、MSSQL 使用 `master`、Redis 使用 DB 0 建立临时连接，仅用于连通性检查或查询数据库清单，不会用于任何用户数据读写。
+
+### 审计日志说明
+
+- 管理台「审计日志」支持按环境/状态筛选、点击记录查看完整语句与错误原因。
+- 清理日志时可选择「清理 30 天前 / 7 天前 / 清空全部」，清理范围会遵循当前的环境/状态筛选条件，并在确认框中明确提示；删除操作不可恢复。
 
 ---
 

@@ -17,12 +17,16 @@ const state = {
   tokens: [],
   activeEnvFilter: "",
   activeTab: "overview",
+  auditLogs: [],
+  auditTotal: 0,
+  auditFilterActive: false,
+  auditDetailId: null,
 };
 
 function escapeHtml(text) {
   const div = document.createElement("div");
   div.textContent = text == null ? "" : String(text);
-  return div.innerHTML;
+  return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function showToast(message) {
@@ -31,6 +35,74 @@ function showToast(message) {
   el.classList.remove("hidden");
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+const TOOL_META = {
+  list_datasources: "列出数据源",
+  list_tables: "列出表",
+  describe_table: "查看表结构",
+  query_readonly: "只读查询",
+  execute_write: "写入执行",
+};
+
+const AUDIT_STATUS_META = {
+  success: { label: "执行成功", cls: "badge-ok" },
+  blocked: { label: "安全拦截", cls: "badge-blocked" },
+  error: { label: "执行失败", cls: "badge-error" },
+};
+
+function auditStatusMeta(status) {
+  return AUDIT_STATUS_META[status] || { label: status || "未知状态", cls: "badge-off" };
+}
+
+function pad2(num) {
+  return String(num).padStart(2, "0");
+}
+
+function formatLocalTime(iso) {
+  if (!iso) return { date: "-", time: "" };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    const raw = String(iso).replace("T", " ");
+    return { date: raw.slice(0, 10), time: raw.slice(11, 19) };
+  }
+  return {
+    date: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
+    time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
+  };
+}
+
+function formatUtcTime(iso) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).replace("T", " ").slice(0, 19) + " UTC";
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} UTC`;
+}
+
+function compactStatement(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch (err) {
+    // 回退到 execCommand 方式
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } finally {
+    document.body.removeChild(ta);
+  }
 }
 
 async function apiFetch(url, options = {}) {
@@ -179,10 +251,19 @@ function renderDatasourceTable() {
 
   tbody.innerHTML = filtered
     .map((d) => {
+      const allowedDbs = d.allowed_databases || [];
+      const hasWildcard = allowedDbs.includes("*");
+      const scopeText = hasWildcard
+        ? "全部可见库"
+        : allowedDbs.length
+        ? `仅 ${allowedDbs.join(", ")}`
+        : d.database_name
+        ? `仅 ${d.database_name}`
+        : "全部可见库（未设默认库）";
       const addr =
         d.db_type === "sqlite"
-          ? d.sqlite_path || d.database_name
-          : `${d.host}:${d.port}/${d.database_name}`;
+          ? d.sqlite_path || d.database_name || "-"
+          : `${d.host}:${d.port}/${d.database_name || "未指定默认库"}`;
       const modeBadge =
         d.mode === "readonly"
           ? `<span class="badge badge-ro">只读</span>`
@@ -198,8 +279,11 @@ function renderDatasourceTable() {
           </td>
           <td><span class="badge ${envBadgeClass(d.env)}">${escapeHtml(d.env)}</span></td>
           <td><code>${escapeHtml(d.db_type)}</code></td>
-          <td class="mono-preview" title="${escapeHtml(addr)}">${escapeHtml(addr)}</td>
-          <td>${modeBadge} <span class="muted" style="font-size:12px;">上限 ${d.max_rows} 行</span></td>
+          <td class="mono-preview addr-cell" title="${escapeHtml(addr)}">${escapeHtml(addr)}</td>
+          <td>
+            <div>${modeBadge} <span class="muted" style="font-size:12px;">上限 ${d.max_rows} 行</span></div>
+            <div class="muted" style="font-size:12px; margin-top:4px;">可访问库：${escapeHtml(scopeText)}</div>
+          </td>
           <td>${statusBadge}</td>
           <td class="text-right">
             <div class="btn-group">
@@ -266,6 +350,7 @@ function openDatasourceModal(ds = null) {
   document.getElementById("ds-host").value = ds ? ds.host : "localhost";
   document.getElementById("ds-port").value = ds ? ds.port : DEFAULT_PORTS.postgresql;
   document.getElementById("ds-db").value = ds ? ds.database_name : "";
+  document.getElementById("ds-allowed-dbs").value = ds ? (ds.allowed_databases || []).join(",") : "";
   document.getElementById("ds-user").value = ds ? ds.username : "";
   document.getElementById("ds-pwd").value = "";
   document.getElementById("pwd-hint").textContent = ds && ds.has_password ? "（已保存加密密码，留空保持不变）" : "";
@@ -304,6 +389,11 @@ function collectDatasourcePayload() {
     timeout_seconds: parseInt(document.getElementById("ds-timeout").value || "15", 10),
     masked_columns: document
       .getElementById("ds-masked")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    allowed_databases: document
+      .getElementById("ds-allowed-dbs")
       .value.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
@@ -394,25 +484,25 @@ function populateSnippetEnvOptions() {
 
 function renderClientSnippet() {
   const mode = document.getElementById("snippet-mode").value;
-  const env = document.getElementById("snippet-env").value || "test";
-  document.getElementById("snippet-env").classList.toggle("hidden", mode !== "env");
+  const envSelect = document.getElementById("snippet-env");
+  const env = envSelect.value || "test";
+  envSelect.classList.toggle("hidden", mode !== "env");
 
   const token = document.getElementById("snippet-token-input").value.trim() || "<YOUR_MCP_TOKEN>";
   const origin = window.location.origin;
 
   const endpointUrl = mode === "env" ? `${origin}/mcp/${env}` : `${origin}/mcp`;
-  const urlWithToken = `${endpointUrl}?token=${token}`;
   const serverKey = mode === "env" ? `db-${env}` : "db-gateway";
 
-  const antigravityConfig = {
+  const urlConfig = {
     mcpServers: {
       [serverKey]: {
-        url: urlWithToken,
+        url: `${endpointUrl}?token=${token}`,
       },
     },
   };
 
-  const headerClientConfig = {
+  const headerConfig = {
     mcpServers: {
       [serverKey]: {
         url: endpointUrl,
@@ -423,7 +513,7 @@ function renderClientSnippet() {
     },
   };
 
-  const stdioBridgeConfig = {
+  const stdioConfig = {
     mcpServers: {
       [`${serverKey}-bridge`]: {
         command: "npx",
@@ -432,28 +522,25 @@ function renderClientSnippet() {
           "mcp-remote",
           endpointUrl,
           "--header",
-          `Authorization:Bearer ${token}`,
+          `Authorization: Bearer ${token}`,
         ],
       },
     },
   };
 
-  const text =
-    `// 1) Antigravity (mcp_config.json 标准 Streamable HTTP url 配置)\n` +
-    JSON.stringify(antigravityConfig, null, 2) +
-    `\n\n// 2) 支持自定义 HTTP Header 的客户端（推荐内网部署优先使用 Bearer Header）：\n` +
-    JSON.stringify(headerClientConfig, null, 2) +
-    `\n\n// 3) 仅支持 Stdio 的老旧客户端桥接配置：\n` +
-    JSON.stringify(stdioBridgeConfig, null, 2);
-
-  document.getElementById("client-snippet-pre").textContent = text;
+  document.getElementById("snippet-url-pre").textContent = JSON.stringify(urlConfig, null, 2);
+  document.getElementById("snippet-header-pre").textContent = JSON.stringify(headerConfig, null, 2);
+  document.getElementById("snippet-stdio-pre").textContent = JSON.stringify(stdioConfig, null, 2);
 }
 
 /* ---------- 审计日志 ---------- */
 async function loadAuditLogs() {
-  const env = document.getElementById("audit-env-filter").value;
-  const status = document.getElementById("audit-status-filter").value;
-  const params = new URLSearchParams({ limit: "100" });
+  const envSelect = document.getElementById("audit-env-filter");
+  const statusSelect = document.getElementById("audit-status-filter");
+  const env = envSelect.value;
+  const status = statusSelect.value;
+
+  const params = new URLSearchParams({ limit: "200" });
   if (env) params.set("env", env);
   if (status) params.set("status", status);
 
@@ -462,49 +549,265 @@ async function loadAuditLogs() {
     apiFetch("/api/stats"),
   ]);
 
-  const envSelect = document.getElementById("audit-env-filter");
-  const curEnv = envSelect.value;
-  const envOptions = [`<option value="">全部环境</option>`].concat(
-    (statsRes.environments || []).map((e) => `<option value="${escapeHtml(e.env)}">${escapeHtml(e.env)}</option>`)
-  );
-  envSelect.innerHTML = envOptions.join("");
-  envSelect.value = curEnv;
+  state.auditLogs = logsRes.items || [];
+  state.auditTotal = typeof logsRes.total === "number" ? logsRes.total : state.auditLogs.length;
+  state.auditFilterActive = Boolean(env || status);
 
+  // 环境下拉同时纳入当前日志里出现过的环境（含已删除数据源的历史记录）
+  const envSet = new Set((statsRes.environments || []).map((e) => e.env));
+  state.auditLogs.forEach((row) => {
+    if (row.env && row.env !== "*") envSet.add(row.env);
+  });
+  const envs = Array.from(envSet).sort();
+  envSelect.innerHTML =
+    `<option value="">全部环境</option>` +
+    envs.map((e) => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`).join("");
+  envSelect.value = env && envs.includes(env) ? env : "";
+  statusSelect.value = AUDIT_STATUS_META[status] ? status : "";
+  if (envSelect.value !== env || statusSelect.value !== status) {
+    // 过滤条件已失效时自动回到无筛选状态
+    state.auditFilterActive = Boolean(envSelect.value || statusSelect.value);
+  }
+
+  renderAuditTable();
+}
+
+function renderAuditTable() {
   const tbody = document.getElementById("audit-table-body");
-  const items = logsRes.items || [];
+  const summary = document.getElementById("audit-summary");
+  const items = state.auditLogs || [];
+  const total = state.auditTotal;
+
+  summary.innerHTML =
+    `共 <strong>${escapeHtml(total)}</strong> 条记录` +
+    (items.length < total ? `，当前展示最近 ${items.length} 条` : "") +
+    (state.auditFilterActive ? ` <span class="badge badge-off">已筛选</span>` : "") +
+    `<span class="muted audit-summary-tip">点击记录行或「详情」可查看完整语句与错误信息</span>`;
+
   if (!items.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted">暂无调用记录。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">暂无符合条件的调用记录。</td></tr>`;
     return;
   }
 
   tbody.innerHTML = items
     .map((row) => {
-      const badgeCls =
+      const statusMeta = auditStatusMeta(row.status);
+      const { date, time } = formatLocalTime(row.created_at);
+      const toolLabel = TOOL_META[row.tool_name] || "工具调用";
+      const stmt = compactStatement(row.statement_preview);
+      const err = compactStatement(row.error_message);
+      const envBadge = row.env
+        ? row.env === "*"
+          ? `<span class="badge badge-off">全部环境</span>`
+          : `<span class="badge ${envBadgeClass(row.env)}">${escapeHtml(row.env)}</span>`
+        : `<span class="badge badge-off">-</span>`;
+      const metric =
         row.status === "success"
-          ? "badge-ok"
-          : row.status === "blocked"
-          ? "badge-blocked"
-          : "badge-error";
-      const statusLabel =
-        row.status === "success" ? "成功" : row.status === "blocked" ? "安全拦截" : "失败";
+          ? `<div class="metric-main">${escapeHtml(row.rows_affected)} 行</div>`
+          : `<div class="metric-main muted">—</div>`;
+
       return `
-        <tr>
-          <td class="muted">${escapeHtml(row.created_at.slice(0, 19).replace("T", " "))}</td>
-          <td>${escapeHtml(row.client_name)}</td>
-          <td>
-            ${row.env ? `<span class="badge ${envBadgeClass(row.env)}">${escapeHtml(row.env)}</span>` : ""}
-            <span class="muted">${escapeHtml(row.datasource_name || "-")}</span>
+        <tr class="audit-row" data-id="${escapeHtml(row.id)}">
+          <td class="audit-time">
+            <div>${escapeHtml(date)}</div>
+            <div class="muted">${escapeHtml(time)}</div>
           </td>
-          <td><code>${escapeHtml(row.tool_name)}</code></td>
-          <td>
-            <div class="mono-preview" title="${escapeHtml(row.statement_preview)}">${escapeHtml(row.statement_preview)}</div>
-            ${row.error_message ? `<div class="error-text" style="font-size:12px;">${escapeHtml(row.error_message)}</div>` : ""}
+          <td class="audit-client">
+            <div class="ellipsis" title="${escapeHtml(row.client_name)}">${escapeHtml(row.client_name || "-")}</div>
           </td>
-          <td><span class="badge ${badgeCls}">${statusLabel}</span></td>
-          <td class="muted">${row.rows_affected} 行 / ${row.duration_ms} ms</td>
+          <td class="audit-target">
+            <div>${envBadge}</div>
+            <div class="ellipsis muted cell-sub" title="${escapeHtml((row.datasource_name || "未指定数据源") + (row.database_name ? " / " + row.database_name : ""))}">
+              ${escapeHtml(row.datasource_name || "未指定数据源")}${row.database_name ? ` / ${escapeHtml(row.database_name)}` : ""}
+            </div>
+          </td>
+          <td class="audit-tool">
+            <div class="tool-label">${escapeHtml(toolLabel)}</div>
+            <code class="ellipsis-block" title="${escapeHtml(row.tool_name)}">${escapeHtml(row.tool_name)}</code>
+          </td>
+          <td class="audit-stmt">
+            <div class="stmt-preview ${stmt ? "" : "muted"}" title="${escapeHtml(stmt || "")}">
+              ${escapeHtml(stmt || "（无语句）")}
+            </div>
+            ${err ? `<div class="stmt-error ellipsis" title="${escapeHtml(err)}">${escapeHtml(err)}</div>` : ""}
+          </td>
+          <td class="audit-status">
+            <span class="badge ${statusMeta.cls}">${escapeHtml(statusMeta.label)}</span>
+          </td>
+          <td class="audit-metric">
+            ${metric}
+            <div class="muted cell-sub">${escapeHtml(row.duration_ms)} ms</div>
+          </td>
+          <td class="text-right audit-action">
+            <div class="btn-group">
+              <button class="btn btn-sm btn-secondary btn-audit-detail" data-id="${escapeHtml(row.id)}">详情</button>
+              <button class="btn btn-sm btn-danger btn-audit-delete" data-id="${escapeHtml(row.id)}">删除</button>
+            </div>
+          </td>
         </tr>`;
     })
     .join("");
+
+  tbody.querySelectorAll(".audit-row").forEach((tr) => {
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openAuditDetail(Number(tr.dataset.id));
+    });
+  });
+  tbody.querySelectorAll(".btn-audit-detail").forEach((btn) => {
+    btn.addEventListener("click", () => openAuditDetail(Number(btn.dataset.id)));
+  });
+  tbody.querySelectorAll(".btn-audit-delete").forEach((btn) => {
+    btn.addEventListener("click", () => deleteAuditLog(Number(btn.dataset.id)));
+  });
+}
+
+async function openAuditDetail(logId) {
+  let row = state.auditLogs.find((x) => Number(x.id) === logId);
+  try {
+    const res = await apiFetch(`/api/audit-logs/${logId}`);
+    if (res.item) row = res.item;
+  } catch (err) {
+    if (!row) {
+      showToast(err.message || "审计日志不存在或已被清理");
+      loadAuditLogs();
+      return;
+    }
+  }
+  if (!row) return;
+
+  state.auditDetailId = logId;
+  const statusMeta = auditStatusMeta(row.status);
+  const localTime = `${formatLocalTime(row.created_at).date} ${formatLocalTime(row.created_at).time}`;
+  const envText = row.env ? (row.env === "*" ? "全部环境" : row.env) : "-";
+  const toolLabel = TOOL_META[row.tool_name] || "工具调用";
+  const stmt = row.statement_preview || "";
+  const err = row.error_message || "";
+
+  document.getElementById("audit-detail-body").innerHTML = `
+    <div class="detail-grid">
+      <div class="detail-item">
+        <span class="detail-label">时间（本地）</span>
+        <strong>${escapeHtml(localTime)}</strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">时间（UTC）</span>
+        <strong>${escapeHtml(formatUtcTime(row.created_at))}</strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">客户端 / 令牌</span>
+        <strong>${escapeHtml(row.client_name || "-")}</strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">状态</span>
+        <strong><span class="badge ${statusMeta.cls}">${escapeHtml(statusMeta.label)}</span></strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">环境</span>
+        <strong>
+          ${
+            row.env && row.env !== "*"
+              ? `<span class="badge ${envBadgeClass(row.env)}">${escapeHtml(row.env)}</span>`
+              : escapeHtml(envText)
+          }
+        </strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">数据源</span>
+        <strong>${escapeHtml(row.datasource_name || "-")}</strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">目标数据库</span>
+        <strong>${escapeHtml(row.database_name || "—（未指定/实例级操作）")}</strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">工具</span>
+        <strong>${escapeHtml(toolLabel)} <code>${escapeHtml(row.tool_name)}</code></strong>
+      </div>
+      <div class="detail-item">
+        <span class="detail-label">影响行数 / 耗时</span>
+        <strong>${row.status === "success" ? escapeHtml(row.rows_affected) + " 行" : "—"} / ${escapeHtml(row.duration_ms)} ms</strong>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">完整语句 / 调用参数</div>
+      <pre class="detail-code">${escapeHtml(stmt || "（无语句）")}</pre>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-section-title">错误 / 拦截原因</div>
+      ${
+        err
+          ? `<pre class="detail-code detail-code-error">${escapeHtml(err)}</pre>`
+          : `<p class="muted">无错误信息</p>`
+      }
+    </div>
+
+    <p class="muted detail-id">日志 ID：#${escapeHtml(row.id)}</p>
+  `;
+  document.getElementById("audit-detail-modal").classList.remove("hidden");
+}
+
+function closeAuditDetail() {
+  document.getElementById("audit-detail-modal").classList.add("hidden");
+  state.auditDetailId = null;
+}
+
+async function deleteAuditLog(logId) {
+  if (!confirm("确认删除这条审计日志吗？删除后不可恢复。")) return;
+  try {
+    await apiFetch(`/api/audit-logs/${logId}`, { method: "DELETE" });
+    showToast("审计日志已删除");
+    closeAuditDetail();
+    loadAuditLogs();
+  } catch (err) {
+    showToast(err.message || "删除失败");
+  }
+}
+
+function openAuditCleanModal() {
+  const total = state.auditTotal || 0;
+  document.getElementById("audit-clean-summary").innerHTML =
+    total > 0
+      ? `当前共有 <strong>${escapeHtml(total)}</strong> 条审计日志（${
+          state.auditFilterActive ? "按当前筛选条件统计" : "全部"
+        }）。请选择清理方式：`
+      : "当前没有可清理的审计日志。";
+  document.getElementById("audit-clean-modal").classList.remove("hidden");
+}
+
+function closeAuditCleanModal() {
+  document.getElementById("audit-clean-modal").classList.add("hidden");
+}
+
+async function runAuditCleanup(days) {
+  const isAll = days === "all";
+  const env = document.getElementById("audit-env-filter").value;
+  const status = document.getElementById("audit-status-filter").value;
+  const scopeParts = [];
+  if (env) scopeParts.push(`环境 ${env}`);
+  if (status) scopeParts.push(`状态 ${auditStatusMeta(status).label}`);
+
+  const msg = isAll
+    ? `确认清空${scopeParts.length ? "【" + scopeParts.join(" / ") + "】下的" : "全部"}审计日志吗？此操作不可恢复。`
+    : `确认清理${scopeParts.length ? "【" + scopeParts.join(" / ") + "】下的" : "全部"} ${days} 天前的审计日志吗？此操作不可恢复。`;
+  if (!confirm(msg)) return;
+
+  const params = new URLSearchParams();
+  if (env) params.set("env", env);
+  if (status) params.set("status", status);
+  if (!isAll) params.set("before_days", String(days));
+  const query = params.toString() ? `?${params.toString()}` : "";
+
+  try {
+    const res = await apiFetch(`/api/audit-logs${query}`, { method: "DELETE" });
+    showToast(res.deleted > 0 ? `已清理 ${res.deleted} 条审计日志` : "没有符合条件的日志可清理");
+    closeAuditCleanModal();
+    loadAuditLogs();
+  } catch (err) {
+    showToast(err.message || "清理失败");
+  }
 }
 
 /* ---------- 事件绑定 ---------- */
@@ -638,7 +941,7 @@ function bindEvents() {
 
   document.getElementById("copy-created-token").addEventListener("click", async () => {
     const val = document.getElementById("created-token-value").textContent;
-    await navigator.clipboard.writeText(val);
+    await copyText(val);
     showToast("已复制 Token 到剪贴板");
   });
   document.getElementById("close-token-banner").addEventListener("click", () => {
@@ -648,9 +951,18 @@ function bindEvents() {
   document.getElementById("snippet-mode").addEventListener("change", renderClientSnippet);
   document.getElementById("snippet-env").addEventListener("change", renderClientSnippet);
   document.getElementById("snippet-token-input").addEventListener("input", renderClientSnippet);
-  document.getElementById("btn-copy-snippet").addEventListener("click", async () => {
-    await navigator.clipboard.writeText(document.getElementById("client-snippet-pre").textContent);
-    showToast("已复制配置内容");
+  document.querySelectorAll(".btn-copy-config").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pre = document.getElementById(btn.dataset.target);
+      if (!pre) return;
+      await copyText(pre.textContent);
+      const label = btn.textContent;
+      btn.textContent = "已复制 ✓";
+      setTimeout(() => {
+        btn.textContent = label;
+      }, 1200);
+      showToast("已复制该类型配置");
+    });
   });
 
   document.getElementById("btn-test-mcp").addEventListener("click", async () => {
@@ -706,6 +1018,24 @@ function bindEvents() {
   document.getElementById("audit-env-filter").addEventListener("change", loadAuditLogs);
   document.getElementById("audit-status-filter").addEventListener("change", loadAuditLogs);
   document.getElementById("btn-refresh-audit").addEventListener("click", loadAuditLogs);
+  document.getElementById("btn-clear-audit").addEventListener("click", openAuditCleanModal);
+
+  document.getElementById("audit-detail-close").addEventListener("click", closeAuditDetail);
+  document.getElementById("audit-detail-close-2").addEventListener("click", closeAuditDetail);
+  document.getElementById("audit-detail-delete").addEventListener("click", () => {
+    if (state.auditDetailId != null) deleteAuditLog(state.auditDetailId);
+  });
+  document.getElementById("audit-detail-modal").addEventListener("click", (e) => {
+    if (e.target.id === "audit-detail-modal") closeAuditDetail();
+  });
+
+  document.getElementById("audit-clean-close").addEventListener("click", closeAuditCleanModal);
+  document.getElementById("audit-clean-modal").addEventListener("click", (e) => {
+    if (e.target.id === "audit-clean-modal") closeAuditCleanModal();
+  });
+  document.querySelectorAll(".clean-option").forEach((btn) => {
+    btn.addEventListener("click", () => runAuditCleanup(btn.dataset.days));
+  });
 }
 
 async function init() {

@@ -1,8 +1,24 @@
-"""多数据库统一适配层（PostgreSQL / MySQL / SQLite / SQL Server / MongoDB / Redis）。"""
+"""多数据库统一适配层（PostgreSQL / MySQL / SQLite / SQL Server / MongoDB / Redis）。
+
+数据库选择策略（对调用方完全显式，无隐藏默认库）：
+
+* 数据源可配置 `database_name`（默认数据库，可为空）与 `allowed_databases`（允许访问的数据库列表）。
+* 访问范围判定顺序：
+  1. `allowed_databases` 包含 `*` → 允许访问实例上所有可见数据库；
+  2. `allowed_databases` 非空 → 仅允许列表内的数据库；
+  3. `allowed_databases` 为空且配置了 `database_name` → 仅允许该默认数据库；
+  4. `allowed_databases` 为空且未配置 `database_name` → 实例级接入，允许访问实例上所有可见数据库。
+* 除 `test_connection` 与 `list_databases` 这类实例级操作外，所有数据操作都必须能确定目标数据库：
+  调用参数显式传入 `database`，或数据源配置了默认数据库。若两者都没有，直接报错并提示先调用
+  `list_databases`，不会静默回退到任何默认库。
+* `test_connection` 与 `list_databases` 仅做连通性/库清单查询：若未设置默认数据库，PG 使用 `postgres`
+  维护库、MSSQL 使用 `master` 系统库、Redis 使用 DB 0 建立临时连接；这些连接不会用于任何用户数据查询。
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -56,24 +72,109 @@ class BaseDatabaseAdapter(ABC):
         self.block_dangerous: bool = bool(ds.get("block_dangerous", True))
         self.masked_columns: list[str] = list(ds.get("masked_columns") or [])
 
+    # ---------- 数据库选择与权限策略 ----------
+
+    def default_database(self) -> str:
+        """数据源配置中显式指定的默认数据库（未配置返回空字符串）。"""
+        return str(self.ds.get("database_name") or "").strip()
+
+    def _configured_allowed_databases(self) -> list[str]:
+        raw = self.ds.get("allowed_databases") or []
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = [part.strip() for part in raw.split(",")]
+        if not isinstance(raw, (list, tuple)):
+            return []
+        result: list[str] = []
+        for item in raw:
+            text = str(item).strip()
+            if text and text not in result:
+                result.append(text)
+        return result
+
+    def allowed_database_policy(self) -> tuple[bool, list[str]]:
+        """返回 (是否允许全部数据库, 显式允许的数据库列表)。"""
+        allowed = self._configured_allowed_databases()
+        if "*" in allowed:
+            return True, []
+        if allowed:
+            return False, allowed
+        default = self.default_database()
+        if default:
+            return False, [default]
+        return True, []
+
+    def database_access_mode(self) -> str:
+        """返回可访问范围模式：`all`（全部可见库）或 `restricted`（仅允许列表内）。"""
+        allow_all, _ = self.allowed_database_policy()
+        return "all" if allow_all else "restricted"
+
+    def database_allowed(self, database: str | None) -> bool:
+        """判断指定数据库是否在当前数据源的允许范围内。"""
+        db = (database or "").strip()
+        if not db:
+            return True
+        allow_all, allowed = self.allowed_database_policy()
+        if allow_all:
+            return True
+        lowered = {item.lower() for item in allowed}
+        return db in allowed or db.lower() in lowered
+
+    def resolve_database(self, requested: str | None = None) -> str:
+        """解析并校验本次调用实际使用的数据库；未指定时返回配置的默认库（可能为空）。"""
+        db = (requested or "").strip()
+        if db and not self.database_allowed(db):
+            _, allowed = self.allowed_database_policy()
+            raise SecurityViolationError(
+                f"数据源 `{self.ds.get('name', '')}` 不允许访问数据库 `{db}`，"
+                f"允许范围：{', '.join(allowed)}。"
+            )
+        return db or self.default_database()
+
+    def _require_database(self, database: str | None) -> str:
+        """未设置默认库时必须显式传入 database，禁止静默回退。"""
+        db = (database or "").strip()
+        if not db:
+            raise ValueError(
+                "当前数据源未设置默认数据库，请显式指定 `database` 参数；"
+                "可先调用 `list_databases` 查看允许访问的数据库列表。"
+            )
+        return db
+
     @abstractmethod
     def test_connection(self) -> dict[str, Any]:
-        """测试数据库连通性并返回版本信息。"""
+        """测试数据库连通性并返回版本信息（实例级操作，无需选定业务库）。"""
+
+    def list_databases(self) -> list[str]:
+        """列出当前数据源可见的数据库名称列表（实例级操作）。"""
+        return []
 
     @abstractmethod
-    def list_tables(self) -> list[dict[str, Any]]:
-        """列出当前数据库中的表、集合或键概览。"""
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        """列出指定数据库中的表、集合或键概览。"""
 
     @abstractmethod
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
         """获取指定表或集合的结构信息。"""
 
     @abstractmethod
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
         """执行只读查询并返回脱敏与截断后的结果。"""
 
     @abstractmethod
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
         """执行写操作（仅在 readwrite 模式下允许）。"""
 
     def _apply_mask_and_limit(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -88,15 +189,18 @@ class BaseDatabaseAdapter(ABC):
 
 
 class PostgresAdapter(BaseDatabaseAdapter):
-    """PostgreSQL 适配器。"""
+    """PostgreSQL 适配器（支持按 database 参数切换数据库）。"""
 
-    def _connect(self):
+    def _connect(self, database: str | None = None):
         import psycopg
 
+        # 仅当 database 为空（仅可能出现在 test_connection / list_databases /
+        # 使用默认库的场景）时回退到维护库 postgres，业务查询前都会经过 _require_database 校验。
+        dbname = (database or "").strip() or self.default_database() or "postgres"
         return psycopg.connect(
             host=self.ds.get("host") or "localhost",
             port=int(self.ds.get("port") or 5432),
-            dbname=self.ds.get("database_name") or "postgres",
+            dbname=dbname,
             user=self.ds.get("username") or "postgres",
             password=self.ds.get("password") or "",
             connect_timeout=self.timeout_seconds,
@@ -116,7 +220,21 @@ class PostgresAdapter(BaseDatabaseAdapter):
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
 
-    def list_tables(self) -> list[dict[str, Any]]:
+    def list_databases(self) -> list[str]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT datname
+                    FROM pg_database
+                    WHERE datistemplate = false AND datallowconn = true
+                    ORDER BY datname
+                    """
+                )
+                return [str(r[0]) for r in cur.fetchall()]
+
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        db = self._require_database(database)
         sql = """
             SELECT
                 table_schema,
@@ -126,7 +244,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
             WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
             ORDER BY table_schema, table_name
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
                 return [
@@ -134,11 +252,13 @@ class PostgresAdapter(BaseDatabaseAdapter):
                         "schema": r[0],
                         "name": f"{r[0]}.{r[1]}" if r[0] != "public" else r[1],
                         "type": r[2],
+                        "database": db,
                     }
                     for r in cur.fetchall()
                 ]
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
+        db = self._require_database(database)
         clean = _validate_identifier(table_name)
         if "." in clean:
             schema, tbl = clean.split(".", 1)
@@ -155,7 +275,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
             WHERE table_schema = %s AND table_name = %s
             ORDER BY ordinal_position
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (schema, tbl))
                 cols = [
@@ -167,11 +287,17 @@ class PostgresAdapter(BaseDatabaseAdapter):
                     }
                     for r in cur.fetchall()
                 ]
-        return {"table": f"{schema}.{tbl}", "columns": cols}
+        return {"database": db, "table": f"{schema}.{tbl}", "columns": cols}
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         cleaned = validate_sql(statement, mode=self.mode, allow_write_tool=False)
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             conn.read_only = True
             with conn.cursor() as cur:
                 cur.execute(cleaned)
@@ -182,7 +308,13 @@ class PostgresAdapter(BaseDatabaseAdapter):
                 rows = [dict(zip(col_names, row)) for row in fetched]
                 return self._apply_mask_and_limit(rows)
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         if self.mode != "readwrite":
             raise SecurityViolationError("当前数据源处于只读模式，禁止执行写入操作。")
         cleaned = validate_sql(
@@ -191,7 +323,7 @@ class PostgresAdapter(BaseDatabaseAdapter):
             allow_write_tool=True,
             block_dangerous=self.block_dangerous,
         )
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(cleaned)
                 affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
@@ -200,16 +332,19 @@ class PostgresAdapter(BaseDatabaseAdapter):
 
 
 class MySQLAdapter(BaseDatabaseAdapter):
-    """MySQL / MariaDB 适配器。"""
+    """MySQL / MariaDB 适配器（支持按 database 参数切换数据库）。"""
 
-    def _connect(self):
+    def _connect(self, database: str | None = None):
         import pymysql
         from pymysql.cursors import DictCursor
 
+        target_db = database.strip() if isinstance(database, str) else database
+        if target_db is None:
+            target_db = self.default_database()
         return pymysql.connect(
             host=self.ds.get("host") or "localhost",
             port=int(self.ds.get("port") or 3306),
-            database=self.ds.get("database_name") or None,
+            database=target_db or None,
             user=self.ds.get("username") or "root",
             password=self.ds.get("password") or "",
             charset="utf8mb4",
@@ -221,7 +356,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
 
     def test_connection(self) -> dict[str, Any]:
         start = time.perf_counter()
-        with self._connect() as conn:
+        with self._connect(database="") as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT VERSION() AS ver")
                 row = cur.fetchone()
@@ -232,19 +367,33 @@ class MySQLAdapter(BaseDatabaseAdapter):
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
 
-    def list_tables(self) -> list[dict[str, Any]]:
+    def list_databases(self) -> list[str]:
+        # 实例级操作：不选择任何库，直接 SHOW DATABASES
+        with self._connect(database="") as conn:
+            with conn.cursor() as cur:
+                cur.execute("SHOW DATABASES")
+                rows = cur.fetchall()
+                names = [str(next(iter(row.values()))) for row in rows]
+                return sorted(names)
+
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        db = self._require_database(database)
         sql = """
             SELECT TABLE_NAME AS name, TABLE_TYPE AS type, TABLE_COMMENT AS comment
             FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA = DATABASE()
+            WHERE TABLE_SCHEMA = %s
             ORDER BY TABLE_NAME
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
-                cur.execute(sql)
-                return [_normalize_row(r) for r in cur.fetchall()]
+                cur.execute(sql, (db,))
+                rows = [_normalize_row(r) for r in cur.fetchall()]
+                for row in rows:
+                    row["database"] = db
+                return rows
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
+        db = self._require_database(database)
         clean = _validate_identifier(table_name)
         sql = """
             SELECT
@@ -255,25 +404,37 @@ class MySQLAdapter(BaseDatabaseAdapter):
                 COLUMN_DEFAULT AS `default`,
                 COLUMN_COMMENT AS `comment`
             FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s
+            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
             ORDER BY ORDINAL_POSITION
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
-                cur.execute(sql, (clean,))
+                cur.execute(sql, (db, clean))
                 cols = [_normalize_row(r) for r in cur.fetchall()]
-        return {"table": clean, "columns": cols}
+        return {"database": db, "table": clean, "columns": cols}
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         cleaned = validate_sql(statement, mode=self.mode, allow_write_tool=False)
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute("SET SESSION TRANSACTION READ ONLY")
                 cur.execute(cleaned)
                 fetched = cur.fetchmany(self.max_rows + 1)
                 return self._apply_mask_and_limit(list(fetched))
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         if self.mode != "readwrite":
             raise SecurityViolationError("当前数据源处于只读模式，禁止执行写入操作。")
         cleaned = validate_sql(
@@ -282,7 +443,7 @@ class MySQLAdapter(BaseDatabaseAdapter):
             allow_write_tool=True,
             block_dangerous=self.block_dangerous,
         )
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 affected = cur.execute(cleaned)
             conn.commit()
@@ -290,10 +451,43 @@ class MySQLAdapter(BaseDatabaseAdapter):
 
 
 class SQLiteAdapter(BaseDatabaseAdapter):
-    """SQLite 本地文件数据库适配器。"""
+    """SQLite 本地文件数据库适配器（单文件，无多库切换概念）。"""
 
-    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
-        db_path = self.ds.get("sqlite_path") or self.ds.get("database_name") or ""
+    def default_database(self) -> str:
+        path = self.ds.get("sqlite_path") or self.ds.get("database_name") or ""
+        return os.path.basename(str(path)) if path else ""
+
+    def allowed_database_policy(self) -> tuple[bool, list[str]]:
+        # SQLite 只有一个数据库文件：若显式配置 allowed_databases 则按配置限制，否则允许访问当前文件
+        allowed = self._configured_allowed_databases()
+        if "*" in allowed:
+            return True, []
+        if allowed:
+            return False, allowed
+        return True, []
+
+    def database_allowed(self, database: str | None) -> bool:
+        db = (database or "").strip()
+        if not db:
+            return True
+        allow_all, allowed = self.allowed_database_policy()
+        if allow_all:
+            return True
+        filename = self.default_database()
+        candidates = {filename.lower(), os.path.splitext(filename)[0].lower()}
+        return db.lower() in candidates or db.lower() in {a.lower() for a in allowed}
+
+    def resolve_database(self, requested: str | None = None) -> str:
+        db = (requested or "").strip()
+        if db and not self.database_allowed(db):
+            raise SecurityViolationError(f"SQLite 数据源 `{self.ds.get('name', '')}` 不允许访问数据库 `{db}`。")
+        return self.default_database()
+
+    def _path(self) -> str:
+        return self.ds.get("sqlite_path") or self.ds.get("database_name") or ""
+
+    def _connect(self, readonly: bool = False, database: str | None = None) -> sqlite3.Connection:
+        db_path = self._path()
         if not db_path:
             raise ValueError("SQLite 数据源未配置 sqlite_path。")
         if readonly:
@@ -318,7 +512,13 @@ class SQLiteAdapter(BaseDatabaseAdapter):
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
 
-    def list_tables(self) -> list[dict[str, Any]]:
+    def list_databases(self) -> list[str]:
+        label = self.default_database()
+        return [label] if label else []
+
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        if database:
+            self.resolve_database(database)
         conn = self._connect(readonly=True)
         try:
             rows = conn.execute(
@@ -328,7 +528,9 @@ class SQLiteAdapter(BaseDatabaseAdapter):
         finally:
             conn.close()
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
+        if database:
+            self.resolve_database(database)
         clean = _validate_identifier(table_name)
         conn = self._connect(readonly=True)
         try:
@@ -347,7 +549,14 @@ class SQLiteAdapter(BaseDatabaseAdapter):
         finally:
             conn.close()
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        if database:
+            self.resolve_database(database)
         cleaned = validate_sql(statement, mode=self.mode, allow_write_tool=False)
         conn = self._connect(readonly=True)
         try:
@@ -360,7 +569,14 @@ class SQLiteAdapter(BaseDatabaseAdapter):
         finally:
             conn.close()
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        if database:
+            self.resolve_database(database)
         if self.mode != "readwrite":
             raise SecurityViolationError("当前数据源处于只读模式，禁止执行写入操作。")
         cleaned = validate_sql(
@@ -379,15 +595,18 @@ class SQLiteAdapter(BaseDatabaseAdapter):
 
 
 class MSSQLAdapter(BaseDatabaseAdapter):
-    """Microsoft SQL Server (MSSQL) 适配器（基于纯 Python pytds）。"""
+    """Microsoft SQL Server (MSSQL) 适配器（基于纯 Python pytds，支持按 database 参数切换）。"""
 
-    def _connect(self):
+    def _connect(self, database: str | None = None):
         import pytds
 
+        # 仅 test_connection / list_databases 且未配置默认库时会回退到 master 系统库；
+        # 所有业务数据操作在调用前都会经过 _require_database 校验。
+        target_db = (database or "").strip() or self.default_database() or "master"
         return pytds.connect(
             server=self.ds.get("host") or "localhost",
             port=int(self.ds.get("port") or 1433),
-            database=self.ds.get("database_name") or "master",
+            database=target_db,
             user=self.ds.get("username") or "sa",
             password=self.ds.get("password") or "",
             timeout=self.timeout_seconds,
@@ -407,18 +626,29 @@ class MSSQLAdapter(BaseDatabaseAdapter):
             "latency_ms": int((time.perf_counter() - start) * 1000),
         }
 
-    def list_tables(self) -> list[dict[str, Any]]:
+    def list_databases(self) -> list[str]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT name FROM sys.databases WHERE state = 0 ORDER BY name")
+                return [str(r["name"]) for r in cur.fetchall()]
+
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        db = self._require_database(database)
         sql = """
             SELECT TABLE_SCHEMA AS [schema], TABLE_NAME AS [name], TABLE_TYPE AS [type]
             FROM INFORMATION_SCHEMA.TABLES
             ORDER BY TABLE_SCHEMA, TABLE_NAME
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql)
-                return [_normalize_row(r) for r in cur.fetchall()]
+                rows = [_normalize_row(r) for r in cur.fetchall()]
+                for row in rows:
+                    row["database"] = db
+                return rows
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
+        db = self._require_database(database)
         clean = _validate_identifier(table_name)
         if "." in clean:
             schema, tbl = clean.split(".", 1)
@@ -435,15 +665,21 @@ class MSSQLAdapter(BaseDatabaseAdapter):
             WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
             ORDER BY ORDINAL_POSITION
         """
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, (schema, tbl))
                 cols = [_normalize_row(r) for r in cur.fetchall()]
-        return {"table": f"{schema}.{tbl}", "columns": cols}
+        return {"database": db, "table": f"{schema}.{tbl}", "columns": cols}
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         cleaned = validate_sql(statement, mode=self.mode, allow_write_tool=False)
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(cleaned)
                 if not cur.description:
@@ -451,7 +687,13 @@ class MSSQLAdapter(BaseDatabaseAdapter):
                 fetched = cur.fetchmany(self.max_rows + 1)
                 return self._apply_mask_and_limit(list(fetched))
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         if self.mode != "readwrite":
             raise SecurityViolationError("当前数据源处于只读模式，禁止执行写入操作。")
         cleaned = validate_sql(
@@ -460,7 +702,7 @@ class MSSQLAdapter(BaseDatabaseAdapter):
             allow_write_tool=True,
             block_dangerous=self.block_dangerous,
         )
-        with self._connect() as conn:
+        with self._connect(db) as conn:
             with conn.cursor() as cur:
                 cur.execute(cleaned)
                 affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
@@ -469,7 +711,7 @@ class MSSQLAdapter(BaseDatabaseAdapter):
 
 
 class MongoDBAdapter(BaseDatabaseAdapter):
-    """MongoDB 文档数据库适配器。"""
+    """MongoDB 文档数据库适配器（支持按 database 参数切换数据库）。"""
 
     def _client(self):
         from pymongo import MongoClient
@@ -507,19 +749,26 @@ class MongoDBAdapter(BaseDatabaseAdapter):
         finally:
             client.close()
 
-    def list_tables(self) -> list[dict[str, Any]]:
-        db_name = self.ds.get("database_name") or "test"
+    def list_databases(self) -> list[str]:
+        client = self._client()
+        try:
+            return sorted(str(name) for name in client.list_database_names())
+        finally:
+            client.close()
+
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        db_name = self._require_database(database)
         client = self._client()
         try:
             db = client[db_name]
             names = sorted(db.list_collection_names())
-            return [{"name": n, "type": "collection"} for n in names]
+            return [{"name": n, "type": "collection", "database": db_name} for n in names]
         finally:
             client.close()
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
         clean = _validate_identifier(table_name)
-        db_name = self.ds.get("database_name") or "test"
+        db_name = self._require_database(database)
         client = self._client()
         try:
             col = client[db_name][clean]
@@ -533,6 +782,7 @@ class MongoDBAdapter(BaseDatabaseAdapter):
                 for k, types in field_types.items()
             ]
             return {
+                "database": db_name,
                 "collection": clean,
                 "estimated_count": col.estimated_document_count(),
                 "inferred_fields": columns,
@@ -540,7 +790,12 @@ class MongoDBAdapter(BaseDatabaseAdapter):
         finally:
             client.close()
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
         """接收 JSON 格式查询描述：{"collection": "users", "action": "find", "filter": {}, "limit": 20}。"""
         try:
             payload = json.loads(statement) if isinstance(statement, str) else statement
@@ -554,7 +809,8 @@ class MongoDBAdapter(BaseDatabaseAdapter):
         pipeline = payload.get("pipeline")
         validate_mongo_operation(action, pipeline, mode="readonly")
 
-        db_name = self.ds.get("database_name") or "test"
+        # 优先使用调用参数 database；也兼容在 JSON 查询体内通过 database 字段显式指定
+        db_name = self._require_database((database or "").strip() or str(payload.get("database") or "").strip())
         limit = min(int(payload.get("limit") or self.max_rows), self.max_rows)
         client = self._client()
         try:
@@ -573,7 +829,12 @@ class MongoDBAdapter(BaseDatabaseAdapter):
         finally:
             client.close()
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
         if self.mode != "readwrite":
             raise SecurityViolationError("当前数据源处于只读模式，禁止执行写入操作。")
         try:
@@ -585,7 +846,7 @@ class MongoDBAdapter(BaseDatabaseAdapter):
         action = str(payload.get("action", "")).lower()
         validate_mongo_operation(action, payload.get("pipeline"), mode=self.mode)
 
-        db_name = self.ds.get("database_name") or "test"
+        db_name = self._require_database((database or "").strip() or str(payload.get("database") or "").strip())
         client = self._client()
         try:
             col = client[db_name][collection_name]
@@ -610,12 +871,18 @@ class MongoDBAdapter(BaseDatabaseAdapter):
 
 
 class RedisAdapter(BaseDatabaseAdapter):
-    """Redis 键值数据库适配器。"""
+    """Redis 键值数据库适配器（`database` 参数为数字 DB 索引）。"""
 
-    def _client(self):
+    def _client(self, database: str | None = None):
         import redis
 
-        db_index = int(self.ds.get("database_name") or 0)
+        # 仅 test_connection / list_databases 在未配置默认库时使用 DB 0 建立实例级连接；
+        # 业务数据操作前均通过 _require_database 校验，不会静默落到 DB 0。
+        raw_index = (database or "").strip() or self.default_database() or "0"
+        try:
+            db_index = int(raw_index)
+        except ValueError as exc:
+            raise ValueError(f"Redis 数据源 `database` 必须为数字 DB 索引，收到：{raw_index}") from exc
         return redis.Redis(
             host=self.ds.get("host") or "localhost",
             port=int(self.ds.get("port") or 6379),
@@ -627,9 +894,19 @@ class RedisAdapter(BaseDatabaseAdapter):
             decode_responses=True,
         )
 
+    def database_allowed(self, database: str | None) -> bool:
+        db = (database or "").strip()
+        if not db:
+            return True
+        try:
+            normalized = str(int(db))
+        except ValueError:
+            return False
+        return super().database_allowed(normalized)
+
     def test_connection(self) -> dict[str, Any]:
         start = time.perf_counter()
-        client = self._client()
+        client = self._client(self.default_database() or "0")
         try:
             info = client.info("server")
             return {
@@ -641,20 +918,37 @@ class RedisAdapter(BaseDatabaseAdapter):
         finally:
             client.close()
 
-    def list_tables(self) -> list[dict[str, Any]]:
-        client = self._client()
+    def list_databases(self) -> list[str]:
+        # 使用 DB 0 读取实例配置中的 databases 数量，仅做枚举，不读写任何业务键
+        client = self._client("0")
         try:
-            _, keys = client.scan(cursor=0, count=min(self.max_rows, 100))
-            return [{"name": k, "type": client.type(k)} for k in keys[: self.max_rows]]
+            count = 16
+            try:
+                conf = client.config_get("databases")
+                if isinstance(conf, dict) and "databases" in conf:
+                    count = int(conf["databases"])
+            except Exception:
+                count = 16
+            return [str(i) for i in range(max(count, 1))]
         finally:
             client.close()
 
-    def describe_table(self, table_name: str) -> dict[str, Any]:
-        client = self._client()
+    def list_tables(self, database: str | None = None) -> list[dict[str, Any]]:
+        db = self._require_database(database)
+        client = self._client(db)
+        try:
+            _, keys = client.scan(cursor=0, count=min(self.max_rows, 100))
+            return [{"name": k, "type": client.type(k), "database": db} for k in keys[: self.max_rows]]
+        finally:
+            client.close()
+
+    def describe_table(self, table_name: str, database: str | None = None) -> dict[str, Any]:
+        db = self._require_database(database)
+        client = self._client(db)
         try:
             key_type = client.type(table_name)
             ttl = client.ttl(table_name)
-            return {"key": table_name, "type": key_type, "ttl_seconds": ttl}
+            return {"database": db, "key": table_name, "type": key_type, "ttl_seconds": ttl}
         finally:
             client.close()
 
@@ -666,10 +960,16 @@ class RedisAdapter(BaseDatabaseAdapter):
             raise ValueError("Redis 命令不能为空。")
         return parts[0], parts[1:]
 
-    def execute_query(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_query(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         cmd, args = self._parse_command(statement)
         normalized = validate_redis_command(cmd, args, mode="readonly")
-        client = self._client()
+        client = self._client(db)
         try:
             result = client.execute_command(normalized, *args)
             if isinstance(result, list):
@@ -681,12 +981,18 @@ class RedisAdapter(BaseDatabaseAdapter):
         finally:
             client.close()
 
-    def execute_write(self, statement: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def execute_write(
+        self,
+        statement: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        db = self._require_database(database)
         if self.mode != "readwrite":
             raise SecurityViolationError("当前 Redis 数据源处于只读模式，禁止执行写入操作。")
         cmd, args = self._parse_command(statement)
         normalized = validate_redis_command(cmd, args, mode=self.mode)
-        client = self._client()
+        client = self._client(db)
         try:
             result = client.execute_command(normalized, *args)
             return {"ok": True, "result": str(result), "rows_affected": 1}

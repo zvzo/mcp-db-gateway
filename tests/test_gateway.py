@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.config import settings
+from app.db_adapters import MySQLAdapter, PostgresAdapter, RedisAdapter
 from app.main import create_app
 from app.security import (
     SecretCipher,
@@ -113,6 +114,47 @@ class SecurityEngineTests(unittest.TestCase):
         self.assertEqual(masked[0]["username"], "alice")
 
 
+class DatabasePolicyTests(unittest.TestCase):
+    """测试多数据库访问范围与显式 database 解析策略。"""
+
+    def test_instance_level_allows_any_database(self) -> None:
+        adapter = PostgresAdapter({"name": "pg", "db_type": "postgresql", "database_name": "", "allowed_databases": []})
+        self.assertEqual(adapter.database_access_mode(), "all")
+        self.assertEqual(adapter.resolve_database("any_db"), "any_db")
+        self.assertEqual(adapter.resolve_database(None), "")
+        # 未设置默认库且未显式传 database 时不得静默回退，直接报错
+        with self.assertRaises(ValueError):
+            adapter.list_tables(None)
+
+    def test_allowed_database_restriction(self) -> None:
+        adapter = PostgresAdapter(
+            {"name": "pg", "db_type": "postgresql", "database_name": "", "allowed_databases": ["app_db", "report_db"]}
+        )
+        self.assertEqual(adapter.database_access_mode(), "restricted")
+        self.assertEqual(adapter.resolve_database("app_db"), "app_db")
+        with self.assertRaises(SecurityViolationError):
+            adapter.resolve_database("secret_db")
+
+    def test_default_database_limits_scope_when_allowed_empty(self) -> None:
+        adapter = MySQLAdapter({"name": "my", "db_type": "mysql", "database_name": "orders", "allowed_databases": []})
+        self.assertEqual(adapter.resolve_database(None), "orders")
+        self.assertEqual(adapter.resolve_database("orders"), "orders")
+        with self.assertRaises(SecurityViolationError):
+            adapter.resolve_database("other_db")
+        wildcard = MySQLAdapter(
+            {"name": "my", "db_type": "mysql", "database_name": "orders", "allowed_databases": ["*"]}
+        )
+        self.assertEqual(wildcard.resolve_database("other_db"), "other_db")
+
+    def test_redis_database_index_policy(self) -> None:
+        adapter = RedisAdapter({"name": "r", "db_type": "redis", "database_name": "", "allowed_databases": ["0", "1"]})
+        self.assertEqual(adapter.resolve_database("1"), "1")
+        with self.assertRaises(SecurityViolationError):
+            adapter.resolve_database("2")
+        with self.assertRaises(ValueError):
+            RedisAdapter({"name": "r2", "db_type": "redis", "database_name": "", "allowed_databases": []}).list_tables()
+
+
 class EndToEndMCPFlowTests(unittest.TestCase):
     """使用真实 SQLite 数据库测试管理 API 与 MCP Streamable HTTP 完整流程。"""
 
@@ -149,9 +191,11 @@ class EndToEndMCPFlowTests(unittest.TestCase):
                         "mode": "readonly",
                         "max_rows": 50,
                         "masked_columns": ["password"],
+                        "allowed_databases": ["*"],
                     },
                 )
                 self.assertEqual(ds_res.status_code, 200)
+                self.assertEqual(ds_res.json()["item"]["allowed_databases"], ["*"])
 
                 # 3. 测试连接
                 ds_id = ds_res.json()["item"]["id"]
@@ -188,7 +232,22 @@ class EndToEndMCPFlowTests(unittest.TestCase):
                 )
                 tool_names = [t["name"] for t in tools_res.json()["result"]["tools"]]
                 self.assertIn("query_readonly", tool_names)
+                self.assertIn("list_databases", tool_names)
                 self.assertNotIn("execute_write", tool_names)
+
+                # 5.1 list_databases 返回允许访问的数据库（SQLite 为数据库文件名）
+                dbs_res = client.post(
+                    "/mcp/test",
+                    headers=headers,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 20,
+                        "method": "tools/call",
+                        "params": {"name": "list_databases", "arguments": {}},
+                    },
+                )
+                dbs_text = dbs_res.json()["result"]["content"][0]["text"]
+                self.assertIn("sample.db", dbs_text)
 
                 # 6. 调用 query_readonly 并验证脱敏生效
                 call_res = client.post(
@@ -200,7 +259,10 @@ class EndToEndMCPFlowTests(unittest.TestCase):
                         "method": "tools/call",
                         "params": {
                             "name": "query_readonly",
-                            "arguments": {"statement": "SELECT id, email, password FROM users"},
+                            "arguments": {
+                                "statement": "SELECT id, email, password FROM users",
+                                "database": "sample.db",
+                            },
                         },
                     },
                 )
@@ -222,6 +284,11 @@ class EndToEndMCPFlowTests(unittest.TestCase):
                 logs = audit_res.json()["items"]
                 self.assertGreaterEqual(len(logs), 1)
                 self.assertEqual(logs[0]["status"], "success")
+                self.assertEqual(logs[0]["database_name"], "sample.db")
+                # list_datasources 返回默认库与可访问范围说明
+                ds_logs = [x for x in logs if x["tool_name"] == "list_datasources"]
+                if ds_logs:
+                    self.assertTrue(ds_logs[0]["statement_preview"])
             finally:
                 settings.data_dir = orig_data_dir
                 settings.admin_password = orig_pwd

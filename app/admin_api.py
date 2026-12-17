@@ -39,6 +39,7 @@ class DatasourcePayload(BaseModel):
     timeout_seconds: int = Field(default=15, ge=1, le=120)
     block_dangerous: bool = True
     masked_columns: list[str] | None = None
+    allowed_databases: list[str] = Field(default_factory=list)
     description: str = ""
     enabled: bool = True
 
@@ -242,6 +243,36 @@ def create_admin_router(storage: GatewayStorage, cipher: SecretCipher) -> APIRou
         _: dict[str, Any] = Depends(require_admin),
     ) -> dict[str, Any]:
         items = storage.list_audit_logs(limit=limit, env=env, status=status)
-        return {"items": items}
+        total = storage.count_audit_logs(env=env, status=status)
+        return {"items": items, "total": total}
+
+    @router.get("/audit-logs/{log_id}")
+    def get_audit_log_detail(
+        log_id: int,
+        _: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        item = storage.get_audit_log(log_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="审计日志不存在或已被清理。")
+        return {"item": item}
+
+    @router.delete("/audit-logs/{log_id}")
+    def delete_audit_log(
+        log_id: int,
+        _: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not storage.delete_audit_log(log_id):
+            raise HTTPException(status_code=404, detail="审计日志不存在或已被清理。")
+        return {"ok": True}
+
+    @router.delete("/audit-logs")
+    def clear_audit_logs(
+        env: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        before_days: int | None = Query(default=None, ge=1, le=3650),
+        _: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        deleted = storage.clear_audit_logs(env=env, status=status, before_days=before_days)
+        return {"ok": True, "deleted": deleted}
 
     return router

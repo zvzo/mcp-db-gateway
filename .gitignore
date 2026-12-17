@@ -1,42 +1,12 @@
-# 环境变量与敏感凭据（仅保留示例模板）
 .env
-.env.*
-!.env.example
-*.master.key
-*.pem
-*.key
-
-# 网关持久化数据与本地数据库文件
-data/
-sqlite_dbs/
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
-
-# Python 虚拟环境与编译缓存
 .venv/
 venv/
-env/
 __pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
+*.pyc
+*.pyo
 .pytest_cache/
-.coverage
-htmlcov/
-
-# 日志与临时目录
-logs/
-*.log
-tmp/
-
-# IDE 与操作系统临时文件
-.vscode/
-.idea/
-*.swp
-*.swo
+data/
+*.db
+*.sqlite
+*.master.key
 .DS_Store
-Thumbs.db
-desktop.ini

@@ -99,7 +99,7 @@
 
         <div class="card">
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table ds-table">
               <thead>
                 <tr>
                   <th>名称</th>
@@ -162,30 +162,66 @@
 
         <div class="card">
           <div class="card-header">
-            <h3>AI 客户端接入配置生成（Streamable HTTP）</h3>
+            <h3>AI 客户端接入配置（Streamable HTTP）</h3>
             <div class="btn-group">
               <select id="snippet-mode" class="input input-sm">
                 <option value="env">环境隔离端点 (/mcp/{env}) — 推荐</option>
                 <option value="unified">统一聚合端点 (/mcp)</option>
               </select>
               <select id="snippet-env" class="input input-sm"></select>
-              <button class="btn btn-sm btn-secondary" id="btn-copy-snippet">复制 JSON</button>
             </div>
           </div>
-          <div class="snippet-grid">
+
+          <div class="snippet-controls">
             <div>
               <label class="field-label" for="snippet-token-input">填入 Token（可粘贴刚生成的 Token 预览完整配置）</label>
               <input id="snippet-token-input" class="input" placeholder="mcp_xxxxxxxxxxxxxxxx" />
             </div>
             <div>
-              <label class="field-label">在线握手测试（initialize + tools/list）</label>
+              <span class="field-label">在线握手测试（initialize + tools/list）</span>
               <div class="btn-group">
                 <button class="btn btn-secondary" id="btn-test-mcp">测试当前配置连通性</button>
                 <span id="mcp-test-status" class="muted"></span>
               </div>
             </div>
           </div>
-          <pre id="client-snippet-pre" class="code-block"></pre>
+
+          <p class="muted snippet-tip">不同客户端支持的接入方式不同，下面按类型拆分，可分别复制对应配置（每份均为独立可用的完整 JSON）。</p>
+
+          <div class="snippet-config-list">
+            <div class="snippet-config-card">
+              <div class="snippet-config-head">
+                <div>
+                  <h4>① URL 传参模式 <span class="snippet-tag">Antigravity / 通用 mcp_config.json</span></h4>
+                  <p class="muted">直接在 URL 中携带 token，适用于支持 Streamable HTTP url 配置的客户端。</p>
+                </div>
+                <button class="btn btn-sm btn-primary btn-copy-config" data-target="snippet-url-pre">复制此配置</button>
+              </div>
+              <pre id="snippet-url-pre" class="code-block"></pre>
+            </div>
+
+            <div class="snippet-config-card">
+              <div class="snippet-config-head">
+                <div>
+                  <h4>② Authorization Header 模式 <span class="snippet-tag">Cursor / Claude Code 等</span></h4>
+                  <p class="muted">通过 Bearer 请求头鉴权，token 不暴露在 URL 中，内网与生产环境优先推荐。</p>
+                </div>
+                <button class="btn btn-sm btn-primary btn-copy-config" data-target="snippet-header-pre">复制此配置</button>
+              </div>
+              <pre id="snippet-header-pre" class="code-block"></pre>
+            </div>
+
+            <div class="snippet-config-card">
+              <div class="snippet-config-head">
+                <div>
+                  <h4>③ Stdio 桥接模式 <span class="snippet-tag">mcp-remote 桥接</span></h4>
+                  <p class="muted">适用于仅支持 Stdio 传输的旧版客户端，通过 npx mcp-remote 转发到网关。</p>
+                </div>
+                <button class="btn btn-sm btn-primary btn-copy-config" data-target="snippet-stdio-pre">复制此配置</button>
+              </div>
+              <pre id="snippet-stdio-pre" class="code-block"></pre>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -194,7 +230,7 @@
         <header class="page-header">
           <div>
             <h2>调用审计日志</h2>
-            <p class="muted">记录所有 AI 工具调用、执行耗时以及安全护栏拦截详情</p>
+            <p class="muted">记录所有 AI 工具调用、执行耗时以及安全护栏拦截详情，点击任意记录可查看完整语句</p>
           </div>
           <div class="btn-group">
             <select id="audit-env-filter" class="input input-sm">
@@ -202,26 +238,39 @@
             </select>
             <select id="audit-status-filter" class="input input-sm">
               <option value="">全部状态</option>
-              <option value="success">成功</option>
-              <option value="blocked">已拦截</option>
-              <option value="error">错误</option>
+              <option value="success">执行成功</option>
+              <option value="blocked">安全拦截</option>
+              <option value="error">执行失败</option>
             </select>
             <button class="btn btn-secondary" id="btn-refresh-audit">刷新</button>
+            <button class="btn btn-danger" id="btn-clear-audit">清理日志</button>
           </div>
         </header>
 
-        <div class="card">
+        <div class="card audit-card">
+          <div class="audit-summary" id="audit-summary"></div>
           <div class="table-wrap">
-            <table class="data-table">
+            <table class="data-table audit-table">
+              <colgroup>
+                <col class="col-audit-time" />
+                <col class="col-audit-client" />
+                <col class="col-audit-target" />
+                <col class="col-audit-tool" />
+                <col class="col-audit-stmt" />
+                <col class="col-audit-status" />
+                <col class="col-audit-metric" />
+                <col class="col-audit-action" />
+              </colgroup>
               <thead>
                 <tr>
-                  <th>时间 (UTC)</th>
-                  <th>客户端/Token</th>
+                  <th>时间</th>
+                  <th>客户端</th>
                   <th>环境 / 数据源</th>
                   <th>工具</th>
-                  <th>语句预览</th>
+                  <th>语句摘要</th>
                   <th>状态</th>
-                  <th>行数 / 耗时</th>
+                  <th>影响 / 耗时</th>
+                  <th class="text-right">操作</th>
                 </tr>
               </thead>
               <tbody id="audit-table-body"></tbody>
@@ -234,99 +283,140 @@
 
   <!-- 数据源编辑弹窗 -->
   <div id="ds-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-ds">
       <div class="modal-header">
         <h3 id="ds-modal-title">新增数据源</h3>
         <button class="btn btn-ghost btn-sm" id="ds-modal-close">✕</button>
       </div>
       <form id="ds-form" class="modal-body">
         <input type="hidden" id="ds-id" />
-        <div class="form-grid">
-          <div>
-            <label class="field-label">数据源名称 *</label>
-            <input id="ds-name" class="input" placeholder="例如 orders-test" required />
-          </div>
-          <div>
-            <label class="field-label">所属环境 *</label>
-            <input id="ds-env" class="input" list="env-suggestions" placeholder="local / test / prod" required />
-            <datalist id="env-suggestions">
-              <option value="local"></option>
-              <option value="dev"></option>
-              <option value="test"></option>
-              <option value="staging"></option>
-              <option value="prod"></option>
-            </datalist>
-          </div>
-          <div>
-            <label class="field-label">数据库类型 *</label>
-            <select id="ds-type" class="input">
-              <option value="postgresql">PostgreSQL</option>
-              <option value="mysql">MySQL / MariaDB</option>
-              <option value="sqlite">SQLite</option>
-              <option value="mssql">SQL Server (MSSQL)</option>
-              <option value="mongodb">MongoDB</option>
-              <option value="redis">Redis</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label">权限模式</label>
-            <select id="ds-mode" class="input">
-              <option value="readonly">只读模式（推荐）</option>
-              <option value="readwrite">读写模式（受安全护栏限制）</option>
-            </select>
+
+        <div class="form-section">
+          <div class="form-section-title">基础信息</div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">数据源名称 *</label>
+              <input id="ds-name" class="input" placeholder="例如 orders-uat" required />
+              <p class="field-hint">全局唯一标识，AI 调用时通过 <code>datasource</code> 参数指定；建议包含环境与用途。</p>
+            </div>
+            <div>
+              <label class="field-label">所属环境 *</label>
+              <input id="ds-env" class="input" list="env-suggestions" placeholder="local / test / prod" required />
+              <datalist id="env-suggestions">
+                <option value="local"></option>
+                <option value="dev"></option>
+                <option value="test"></option>
+                <option value="staging"></option>
+                <option value="prod"></option>
+              </datalist>
+              <p class="field-hint">用于环境隔离路由，对应 MCP 端点 <code>/mcp/{env}</code> 与令牌的允许环境校验。</p>
+            </div>
+            <div>
+              <label class="field-label">数据库类型 *</label>
+              <select id="ds-type" class="input">
+                <option value="postgresql">PostgreSQL</option>
+                <option value="mysql">MySQL / MariaDB</option>
+                <option value="sqlite">SQLite</option>
+                <option value="mssql">SQL Server (MSSQL)</option>
+                <option value="mongodb">MongoDB</option>
+                <option value="redis">Redis</option>
+              </select>
+              <p class="field-hint">决定连接驱动与元数据查询方式；SQLite 为单文件库，无需填写主机与端口。</p>
+            </div>
+            <div>
+              <label class="field-label">权限模式</label>
+              <select id="ds-mode" class="input">
+                <option value="readonly">只读模式（推荐）</option>
+                <option value="readwrite">读写模式（受安全护栏限制）</option>
+              </select>
+              <p class="field-hint">只读模式强制拦截所有写操作；读写模式允许写入工具，但仍受下方「拦截高危语句」约束。</p>
+            </div>
           </div>
         </div>
 
-        <div id="network-fields" class="form-grid">
-          <div>
-            <label class="field-label">主机地址 (Host)</label>
-            <input id="ds-host" class="input" placeholder="localhost 或容器服务名" />
+        <div class="form-divider"></div>
+
+        <div class="form-section">
+          <div class="form-section-title">连接信息</div>
+          <div id="network-fields" class="form-grid">
+            <div>
+              <label class="field-label">主机地址 (Host)</label>
+              <input id="ds-host" class="input" placeholder="localhost 或容器服务名" />
+              <p class="field-hint">数据库服务器地址；网关运行在 Docker 容器内时，请填写容器网络可访问的主机名或 IP。</p>
+            </div>
+            <div>
+              <label class="field-label">端口 (Port)</label>
+              <input id="ds-port" type="number" class="input" placeholder="5432" />
+              <p class="field-hint">留空或填写 0 时使用该类型默认端口（PG 5432 / MySQL 3306 / MSSQL 1433 / MongoDB 27017 / Redis 6379）。</p>
+            </div>
+            <div>
+              <label class="field-label">默认数据库（可留空）</label>
+              <input id="ds-db" class="input" placeholder="留空 = 不指定默认库" />
+              <p class="field-hint">留空即「实例级接入」：不预设默认库，AI 需先调用 <code>list_databases</code> 查看可用库，再在工具中通过 <code>database</code> 参数指定。填写后，未传 <code>database</code> 的调用将使用该默认库。</p>
+            </div>
+            <div>
+              <label class="field-label">用户名</label>
+              <input id="ds-user" class="input" placeholder="ai_readonly" />
+              <p class="field-hint">建议使用最小权限的只读账号；SQLite 无需填写。</p>
+            </div>
+            <div class="col-span-2">
+              <label class="field-label">密码 <span id="pwd-hint" class="muted"></span></label>
+              <input id="ds-pwd" type="password" class="input" placeholder="留空表示不修改或无密码" autocomplete="new-password" />
+              <p class="field-hint">使用 Fernet 加密存储，页面与 AI 均不回显明文；编辑时留空表示保留原有密码。</p>
+            </div>
           </div>
-          <div>
-            <label class="field-label">端口 (Port)</label>
-            <input id="ds-port" type="number" class="input" placeholder="5432" />
-          </div>
-          <div>
-            <label class="field-label">数据库名 / Redis DB 索引</label>
-            <input id="ds-db" class="input" placeholder="app_db 或 0" />
-          </div>
-          <div>
-            <label class="field-label">用户名</label>
-            <input id="ds-user" class="input" placeholder="ai_readonly" />
-          </div>
-          <div class="col-span-2">
-            <label class="field-label">密码 <span id="pwd-hint" class="muted"></span></label>
-            <input id="ds-pwd" type="password" class="input" placeholder="留空表示不修改或无密码" autocomplete="new-password" />
+          <div id="sqlite-fields" class="hidden">
+            <label class="field-label">SQLite 文件路径（容器内路径）</label>
+            <input id="ds-sqlite-path" class="input" placeholder="/app/data/sample.db" />
+            <p class="field-hint">填写网关容器内可读的绝对路径（如 /app/data/sample.db）；SQLite 为单文件数据库，<code>database</code> 参数可省略或填写文件名。</p>
           </div>
         </div>
 
-        <div id="sqlite-fields" class="hidden">
-          <label class="field-label">SQLite 文件路径（容器内路径）</label>
-          <input id="ds-sqlite-path" class="input" placeholder="/app/data/sample.db" />
-        </div>
+        <div class="form-divider"></div>
 
-        <div class="form-grid">
+        <div class="form-section">
+          <div class="form-section-title">可访问数据库范围</div>
           <div>
-            <label class="field-label">最大返回行数 (max_rows)</label>
-            <input id="ds-max-rows" type="number" class="input" value="100" min="1" max="5000" />
-          </div>
-          <div>
-            <label class="field-label">超时时间（秒）</label>
-            <input id="ds-timeout" type="number" class="input" value="15" min="1" max="120" />
-          </div>
-          <div class="col-span-2">
-            <label class="field-label">敏感脱敏字段（逗号分隔）</label>
-            <input id="ds-masked" class="input" value="password,passwd,secret,token,api_key,private_key" />
-          </div>
-          <div class="col-span-2">
-            <label class="field-label">备注说明（供 AI 理解业务用途）</label>
-            <input id="ds-desc" class="input" placeholder="例如：测试环境订单库（仅包含脱敏订单数据）" />
+            <label class="field-label">允许访问的数据库（多个用英文逗号分隔）</label>
+            <input id="ds-allowed-dbs" class="input" placeholder="例如：app_db,report_db 或 *（留空按下方规则）" />
+            <p class="field-hint">
+              生效规则（自上而下）：填 <code>*</code> 表示允许实例上全部可见数据库；填具体库名（可多个）表示仅允许列表内的库；留空且已填写「默认数据库」表示仅允许该默认库；留空且未填写「默认数据库」表示实例级接入，允许访问实例上全部可见数据库。
+            </p>
+            <p class="field-hint field-hint-warn">超出范围的 <code>database</code> 参数会被安全护栏拦截并在审计日志中标记为「安全拦截」。Redis 请填写数字 DB 索引（如 0,1）；SQLite 可留空。</p>
           </div>
         </div>
 
-        <div class="checkbox-row">
-          <label><input type="checkbox" id="ds-block-dangerous" checked /> 拦截高危语句（无 WHERE 的 UPDATE/DELETE、DROP DATABASE、TRUNCATE）</label>
-          <label><input type="checkbox" id="ds-enabled" checked /> 启用该数据源</label>
+        <div class="form-divider"></div>
+
+        <div class="form-section">
+          <div class="form-section-title">查询与安全护栏</div>
+          <div class="form-grid">
+            <div>
+              <label class="field-label">最大返回行数 (max_rows)</label>
+              <input id="ds-max-rows" type="number" class="input" value="100" min="1" max="5000" />
+              <p class="field-hint">单次查询最多返回的行数，超出部分会被截断并标记 <code>truncated</code>。</p>
+            </div>
+            <div>
+              <label class="field-label">超时时间（秒）</label>
+              <input id="ds-timeout" type="number" class="input" value="15" min="1" max="120" />
+              <p class="field-hint">连接建立与语句执行的超时上限，PostgreSQL 会同时下发 <code>statement_timeout</code>。</p>
+            </div>
+            <div class="col-span-2">
+              <label class="field-label">敏感脱敏字段（逗号分隔）</label>
+              <input id="ds-masked" class="input" value="password,passwd,secret,token,api_key,private_key" />
+              <p class="field-hint">结果集中列名匹配的字段会被替换为 <code>***</code>，默认覆盖常见敏感列名。</p>
+            </div>
+            <div class="col-span-2">
+              <label class="field-label">备注说明（供 AI 理解业务用途）</label>
+              <input id="ds-desc" class="input" placeholder="例如：UAT 环境订单库（仅包含脱敏订单数据）" />
+              <p class="field-hint">该说明会随 <code>list_datasources</code> 返回给 AI，用于判断该数据源适合回答什么问题。</p>
+            </div>
+          </div>
+
+          <div class="checkbox-row">
+            <label><input type="checkbox" id="ds-block-dangerous" checked /> 拦截高危语句（无 WHERE 的 UPDATE/DELETE、DROP DATABASE、TRUNCATE）</label>
+            <label><input type="checkbox" id="ds-enabled" checked /> 启用该数据源（停用后 AI 无法解析到它，但配置与历史审计记录仍保留）</label>
+          </div>
         </div>
 
         <div id="ds-test-result" class="test-result hidden"></div>
@@ -369,6 +459,40 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 审计日志详情弹窗 -->
+  <div id="audit-detail-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3>审计日志详情</h3>
+        <button class="btn btn-ghost btn-sm" id="audit-detail-close">✕</button>
+      </div>
+      <div class="modal-body" id="audit-detail-body"></div>
+      <div class="modal-footer modal-footer-padded">
+        <button class="btn btn-sm btn-danger" id="audit-detail-delete">删除此条记录</button>
+        <button class="btn btn-sm btn-ghost" id="audit-detail-close-2">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 审计日志清理弹窗 -->
+  <div id="audit-clean-modal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>清理审计日志</h3>
+        <button class="btn btn-ghost btn-sm" id="audit-clean-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" id="audit-clean-summary"></p>
+        <div class="clean-options">
+          <button class="btn btn-secondary clean-option" data-days="30">清理 30 天前的日志</button>
+          <button class="btn btn-secondary clean-option" data-days="7">清理 7 天前的日志</button>
+          <button class="btn btn-danger clean-option" data-days="all">清空全部审计日志</button>
+        </div>
+        <p class="muted clean-warning">清理操作不可恢复，请谨慎操作。</p>
+      </div>
     </div>
   </div>
 
